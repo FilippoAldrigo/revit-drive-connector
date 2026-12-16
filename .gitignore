@@ -13,6 +13,8 @@ token_store/
 
 # Build and dist outputs (keep installer if needed, ignore payload/intermediate)
 dist/payload/
+dist/private/
+dist/payload_private/
 dist/test_*
 dist/*.deps.json
 dist/*.runtimeconfig.json

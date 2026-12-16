@@ -30,6 +30,9 @@ namespace RevitDriveConnector.Addin.Services
             }
             if (batch.Count == 0) return;
 
+            var grantedBatch = new List<BorrowRequest>();
+            var blockedBatch = new List<BorrowRequest>();
+
             bool ok = SynchronizationCoordinator.ExecuteLockedCentralOperation(doc, () =>
             {
                 var relOptions = new RelinquishOptions(false)
@@ -41,7 +44,22 @@ namespace RevitDriveConnector.Addin.Services
                     UserWorksets = true
                 };
                 WorksharingUtils.RelinquishOwnership(doc, relOptions, new TransactWithCentralOptions());
-                return true;
+
+                foreach (var req in batch)
+                {
+                    var elemId = new ElementId(req.ElementId);
+                    if (doc.GetElement(elemId) != null &&
+                        WorksharingUtils.GetCheckoutStatus(doc, elemId, out _) == CheckoutStatus.OwnedByCurrentUser)
+                    {
+                        blockedBatch.Add(req);
+                    }
+                    else
+                    {
+                        grantedBatch.Add(req);
+                    }
+                }
+
+                return grantedBatch.Count > 0;
             }, out string err);
 
             if (!ok)
@@ -54,7 +72,17 @@ namespace RevitDriveConnector.Addin.Services
                 return;
             }
 
-            foreach (var req in batch)
+            if (blockedBatch.Count > 0)
+            {
+                System.Windows.MessageBox.Show(
+                    "Uno o più elementi richiesti contengono modifiche locali non ancora sincronizzate e non possono essere rilasciati automaticamente.\n\n" +
+                    "Esegui prima 'Sincronizza Drive' per pubblicare le tue modifiche e liberare gli elementi.",
+                    "Drive Connector - Sincronizzazione Richiesta",
+                    System.Windows.MessageBoxButton.OK,
+                    System.Windows.MessageBoxImage.Information);
+            }
+
+            foreach (var req in grantedBatch)
             {
                 try
                 {
@@ -111,7 +139,8 @@ namespace RevitDriveConnector.Addin.Services
 
         public static bool RelinquishAndGrantImmediate(Document doc, BorrowRequest request, string username, out string errorMessage)
         {
-            return SynchronizationCoordinator.ExecuteLockedCentralOperation(doc, () =>
+            bool stillOwnedByCurrentUser = false;
+            bool ok = SynchronizationCoordinator.ExecuteLockedCentralOperation(doc, () =>
             {
                 var relOptions = new RelinquishOptions(false)
                 {
@@ -122,8 +151,23 @@ namespace RevitDriveConnector.Addin.Services
                     UserWorksets = true
                 };
                 WorksharingUtils.RelinquishOwnership(doc, relOptions, new TransactWithCentralOptions());
+
+                var elemId = new ElementId(request.ElementId);
+                if (doc.GetElement(elemId) != null &&
+                    WorksharingUtils.GetCheckoutStatus(doc, elemId, out _) == CheckoutStatus.OwnedByCurrentUser)
+                {
+                    stillOwnedByCurrentUser = true;
+                    return false;
+                }
                 return true;
             }, out errorMessage);
+
+            if (ok && stillOwnedByCurrentUser)
+            {
+                errorMessage = "L'elemento contiene modifiche locali non ancora sincronizzate. Esegui prima 'Sincronizza Drive' per poterlo rilasciare.";
+                return false;
+            }
+            return ok;
         }
 
         public static void OnIdlingCheck(UIApplication uiapp)

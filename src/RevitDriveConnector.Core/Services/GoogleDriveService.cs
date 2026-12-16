@@ -97,8 +97,10 @@ namespace RevitDriveConnector.Core.Services
             string? expectedBaseHash = null,
             bool isInitialCreate = false,
             CancellationToken ct = default,
-            Action<TransferProgressInfo>? progressCallback = null)
-            => _sync.UploadProjectChangesAsync(projectName, localCentralFilePath, user, expectedBaseVersion, expectedBaseHash, isInitialCreate, ct, progressCallback);
+            Action<TransferProgressInfo>? progressCallback = null,
+            string? activeLockToken = null,
+            bool isNewCentralEpoch = false)
+            => _sync.UploadProjectChangesAsync(projectName, localCentralFilePath, user, expectedBaseVersion, expectedBaseHash, isInitialCreate, ct, progressCallback, activeLockToken, isNewCentralEpoch);
 
         public Task UploadProjectLinksAsync(string projectName, string localLinksDir, CancellationToken ct = default)
             => _sync.UploadProjectLinksAsync(projectName, localLinksDir, ct);
@@ -169,6 +171,15 @@ namespace RevitDriveConnector.Core.Services
         public Task<ProjectHistoryResponse> GetProjectHistoryAsync(string projectName, CancellationToken ct = default)
             => _sync.GetProjectHistoryAsync(projectName, ct);
 
+        public Task<StageRollbackResponse> StageRollbackRevisionAsync(
+            string projectName,
+            string revisionId,
+            string user,
+            string machine,
+            CancellationToken ct = default,
+            Action<TransferProgressInfo>? progressCallback = null)
+            => _sync.StageRollbackRevisionAsync(projectName, revisionId, user, machine, ct, progressCallback);
+
         public Task<RollbackResponse> RollbackProjectAsync(
             string projectName,
             string revisionId,
@@ -194,6 +205,9 @@ namespace RevitDriveConnector.Core.Services
         // --- Diagnostics & Pre-flight ---
         public Task<GoogleAccountInfo?> ValidateCurrentCredentialAsync(CancellationToken ct = default)
             => _auth.ValidateCurrentCredentialAsync(ct);
+
+        public Task<(GoogleAccountInfo? Account, bool IsNetworkError, string? ErrorMessage)> ValidateCredentialDetailedAsync(CancellationToken ct = default)
+            => _auth.ValidateCredentialDetailedAsync(ct);
 
         public DiskCleanupResult PerformIntelligentCleanup(int maxSnapshotAgeDays = 7)
             => DiskCleanupService.PerformIntelligentCleanup(LocalCachePath, AppDataDir, maxSnapshotAgeDays);

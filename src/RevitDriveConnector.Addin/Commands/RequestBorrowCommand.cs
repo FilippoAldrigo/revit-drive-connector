@@ -49,7 +49,10 @@ namespace RevitDriveConnector.Addin.Commands
             string currentUsername = doc.Application.Username;
 
             // Allinea prima il modello centrale nella cache locale per leggere lo stato reale dei permessi dal Cloud
-            SynchronizationCoordinator.AlignCentralFromCloudSync(doc);
+            if (!SynchronizationCoordinator.AlignCentralFromCloudSync(doc))
+            {
+                return Result.Cancelled;
+            }
 
             int sentCount = 0;
             int alreadyOwnedCount = 0;

@@ -42,6 +42,18 @@ namespace RevitDriveConnector.Core.Models
  [JsonPropertyName("centralFileSizeBytes")]
  public long CentralFileSizeBytes { get; set; }
 
+ [JsonPropertyName("centralEpochId")]
+ public string? CentralEpochId { get; set; }
+
+ [JsonPropertyName("centralEpisodeVersion")]
+ public int? CentralEpisodeVersion { get; set; }
+
+ [JsonPropertyName("centralEpisodeGuid")]
+ public string? CentralEpisodeGuid { get; set; }
+
+ [JsonPropertyName("episodeHistory")]
+ public Dictionary<int, string>? EpisodeHistory { get; set; }
+
  [JsonPropertyName("files")]
  public List<FileEntry> Files { get; set; } = new();
 

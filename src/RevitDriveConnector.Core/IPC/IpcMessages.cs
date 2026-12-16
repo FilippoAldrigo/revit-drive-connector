@@ -38,6 +38,7 @@ namespace RevitDriveConnector.Core.IPC
         PreflightCheck,
         GetVersionHistory,
         RollbackProjectVersion,
+        StageRollbackRevision,
         CheckCloudLinkUpdates,
         DownloadCloudLink,
         RunDiskCleanup,

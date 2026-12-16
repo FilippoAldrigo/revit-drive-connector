@@ -55,6 +55,7 @@ namespace RevitDriveConnector.Tests
         public bool SimulateSharedDriveDeleteForbidden { get; set; }
         public int FailNextChunkPutCount { get; set; }
         public int FailNextListWith429Count { get; set; }
+        public string? FailUploadForFileName { get; set; }
         public int TotalListCalls { get; private set; }
         public int TotalChunkPuts { get; private set; }
         public int TotalTrashPatches { get; private set; }
@@ -189,6 +190,16 @@ namespace RevitDriveConnector.Tests
                 }
             }
 
+            lock (_lock)
+            {
+                if (!string.IsNullOrEmpty(targetFileId) &&
+                    string.Equals(fileName, "unnamed", StringComparison.Ordinal) &&
+                    _files.TryGetValue(targetFileId, out var existingTarget))
+                {
+                    fileName = existingTarget.Name;
+                }
+            }
+
             var session = new UploadSession
             {
                 TargetFileId = targetFileId,
@@ -239,6 +250,15 @@ namespace RevitDriveConnector.Tests
                 {
                     FailNextChunkPutCount--;
                     return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                }
+
+                if (!string.IsNullOrEmpty(FailUploadForFileName) &&
+                    string.Equals(session.FileName, FailUploadForFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                    {
+                        Content = new StringContent($"Simulated upload error for {session.FileName}")
+                    };
                 }
 
                 long start = contentRange?.From ?? 0;

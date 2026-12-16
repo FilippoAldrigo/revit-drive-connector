@@ -122,21 +122,29 @@ namespace RevitDriveConnector.Addin.Commands
                 };
                 saveOptions.SetWorksharingOptions(wsOptions);
 
-                doc.SaveAs(centralFilePath, saveOptions);
-
+                SynchronizationCoordinator.AllowInternalCentralAccess = true;
                 try
                 {
-                    var relinquishOpts = new RelinquishOptions(true)
+                    doc.SaveAs(centralFilePath, saveOptions);
+
+                    try
                     {
-                        StandardWorksets = true,
-                        ViewWorksets = true,
-                        FamilyWorksets = true,
-                        UserWorksets = true,
-                        CheckedOutElements = true
-                    };
-                    WorksharingUtils.RelinquishOwnership(doc, relinquishOpts, new TransactWithCentralOptions());
+                        var relinquishOpts = new RelinquishOptions(true)
+                        {
+                            StandardWorksets = true,
+                            ViewWorksets = true,
+                            FamilyWorksets = true,
+                            UserWorksets = true,
+                            CheckedOutElements = true
+                        };
+                        WorksharingUtils.RelinquishOwnership(doc, relinquishOpts, new TransactWithCentralOptions());
+                    }
+                    catch { }
                 }
-                catch { }
+                finally
+                {
+                    SynchronizationCoordinator.AllowInternalCentralAccess = false;
+                }
 
                 // 4. Spostiamo temporaneamente la sessione per liberare centralFilePath mentre eseguiamo l'upload iniziale su Google Drive
                 string tempTransitionDir = Path.Combine(Path.GetTempPath(), "RevitDrivePublish_" + Guid.NewGuid().ToString("N"));
@@ -181,23 +189,16 @@ namespace RevitDriveConnector.Addin.Commands
                 }
 
                 // 6. Crea e attiva il Modello Locale dell'utente dopo il completamento dell'upload iniziale
-                string localFilePath = Path.Combine(localDir, $"{projectName}_{username}.rvt");
-                string localBackupDir = Path.Combine(localDir, $"{projectName}_{username}_backup");
-
-                SafeDeleteFileAndDirectory(localFilePath, localBackupDir);
-
-                int suffix = 1;
-                while (File.Exists(localFilePath) || Directory.Exists(localBackupDir))
-                {
-                    localFilePath = Path.Combine(localDir, $"{projectName}_{username}_{suffix}.rvt");
-                    localBackupDir = Path.Combine(localDir, $"{projectName}_{username}_{suffix}_backup");
-                    suffix++;
-                }
-
-                var centralModelPath = ModelPathUtils.ConvertUserVisiblePathToModelPath(centralFilePath);
+                string localFilePath = WorksharingCompatibilityService.CreateOrReplaceCompatibleLocal(
+                    centralFilePath,
+                    localDir,
+                    projectName,
+                    username,
+                    projectDir,
+                    openDocPaths: null,
+                    out _);
                 var localModelPath = ModelPathUtils.ConvertUserVisiblePathToModelPath(localFilePath);
 
-                WorksharingUtils.CreateNewLocal(centralModelPath, localModelPath);
                 SynchronizationCoordinator.ActiveProjectId = projectName;
                 SynchronizationCoordinator.SuppressNextAutoReload = true;
 
@@ -208,7 +209,15 @@ namespace RevitDriveConnector.Addin.Commands
                         DetachFromCentralOption = DetachFromCentralOption.DoNotDetach
                     };
                     RecentFilesService.RegisterInRevitRecentFiles(uiapp.Application.VersionNumber, localFilePath);
-                    uiapp.OpenAndActivateDocument(localModelPath, openOpts, false);
+                    SynchronizationCoordinator.SuppressNextOpenIntercept = true;
+                    try
+                    {
+                        uiapp.OpenAndActivateDocument(localModelPath, openOpts, false);
+                    }
+                    finally
+                    {
+                        SynchronizationCoordinator.SuppressNextOpenIntercept = false;
+                    }
 
                     try
                     {

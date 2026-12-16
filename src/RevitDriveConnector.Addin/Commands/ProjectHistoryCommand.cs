@@ -32,7 +32,7 @@ namespace RevitDriveConnector.Addin.Commands
             string projectId = SynchronizationCoordinator.ExtractProjectName(centralPath);
             string user = doc.Application.Username;
 
-            var win = new ProjectHistoryWindow(projectId, user);
+            var win = new ProjectHistoryWindow(uiapp, projectId, user);
             win.ShowDialog();
             return Result.Succeeded;
         }

@@ -271,7 +271,7 @@ namespace RevitDriveConnector.Core.Services
                         string hbProj = hbReq != null && hbReq.TryGetValue("ProjectId", out var hp) ? hp : "";
                         string hbToken = hbReq != null && hbReq.TryGetValue("LockToken", out var ht) ? ht : "";
                         string hbUser = hbReq != null && hbReq.TryGetValue("User", out var hu) ? hu : "";
-                        bool hbOk = await DriveService.HeartbeatProjectLockAsync(hbProj, hbToken, hbUser, config.SyncTimeoutSeconds, ct);
+                        bool hbOk = await DriveService.HeartbeatProjectLockAsync(hbProj, hbToken, hbUser, Math.Max(180, config.SyncTimeoutSeconds), ct);
                         return new IpcResponse { RequestId = request.RequestId, Success = hbOk };
 
                     case IpcCommand.ReleaseSyncLock:
@@ -282,6 +282,8 @@ namespace RevitDriveConnector.Core.Services
                         string user = "";
                         long? expectedBaseVersion = null;
                         string? expectedBaseHash = null;
+                        bool releaseLockOnFailure = true;
+                        bool isNewCentralEpoch = false;
 
                         using (var payloadDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(request.PayloadJson) ? "{}" : request.PayloadJson))
                         {
@@ -294,10 +296,15 @@ namespace RevitDriveConnector.Core.Services
                                 expectedBaseVersion = parsedVer;
                             if (root.TryGetProperty("ExpectedBaseHash", out var hEl) && hEl.ValueKind == JsonValueKind.String)
                                 expectedBaseHash = hEl.GetString();
+                            if (root.TryGetProperty("ReleaseLockOnFailure", out var rEl) && (rEl.ValueKind == JsonValueKind.True || rEl.ValueKind == JsonValueKind.False))
+                                releaseLockOnFailure = rEl.GetBoolean();
+                            if (root.TryGetProperty("IsNewCentralEpoch", out var eEl) && (eEl.ValueKind == JsonValueKind.True || eEl.ValueKind == JsonValueKind.False))
+                                isNewCentralEpoch = eEl.GetBoolean();
                         }
 
                         if (request.Command == IpcCommand.UploadProjectChanges && !string.IsNullOrEmpty(upCentral))
                         {
+                            bool uploadSucceeded = false;
                             try
                             {
                                 var (lockValid, lockReason) = await DriveService.VerifyLockOwnershipAsync(upProj, token, user, ct);
@@ -319,11 +326,14 @@ namespace RevitDriveConnector.Core.Services
                                     expectedBaseHash,
                                     isInitialCreate: false,
                                     ct: ct,
-                                    progressCallback: progressCallback);
+                                    progressCallback: progressCallback,
+                                    activeLockToken: token,
+                                    isNewCentralEpoch: isNewCentralEpoch);
+                                uploadSucceeded = true;
                             }
                             finally
                             {
-                                if (!string.IsNullOrWhiteSpace(token))
+                                if (!string.IsNullOrWhiteSpace(token) && (uploadSucceeded || releaseLockOnFailure))
                                 {
                                     try { await DriveService.ReleaseProjectLockAsync(upProj, token, user, CancellationToken.None); } catch { }
                                 }
@@ -503,11 +513,15 @@ namespace RevitDriveConnector.Core.Services
                         long minBytes = preReq?.MinRequiredFreeBytes ?? (2L * 1024 * 1024 * 1024);
                         var (diskOk, freeBytes, totalBytes, driveName) = DiskCleanupService.CheckDiskSpace(DriveService.LocalCachePath, minBytes);
 
-                        var authInfo = await DriveService.ValidateCurrentCredentialAsync(ct);
+                        var (authInfo, isNetErr, netErrMsg) = await DriveService.ValidateCredentialDetailedAsync(ct);
                         bool authOk = authInfo != null && authInfo.IsConnected;
 
                         string? preflightError = null;
-                        if (!authOk)
+                        if (isNetErr)
+                        {
+                            preflightError = $"Connessione a Google Drive momentaneamente non disponibile ({netErrMsg ?? "rete assente"}). Verifica internet prima di sincronizzare.";
+                        }
+                        else if (!authOk)
                         {
                             preflightError = "Account Google non autenticato o token revocato. Effettua l'accesso da 'Account Google' nel Ribbon prima di sincronizzare.";
                         }
@@ -520,6 +534,7 @@ namespace RevitDriveConnector.Core.Services
                         {
                             Success = authOk && diskOk,
                             IsAuthValid = authOk,
+                            IsNetworkError = isNetErr,
                             AuthEmail = authInfo?.Email ?? "",
                             IsDiskSpaceSufficient = diskOk,
                             AvailableFreeBytes = freeBytes,
@@ -544,6 +559,26 @@ namespace RevitDriveConnector.Core.Services
                             RequestId = request.RequestId,
                             Success = true,
                             DataJson = JsonSerializer.Serialize(historyResp)
+                        };
+
+                    case IpcCommand.StageRollbackRevision:
+                        var stReq = JsonSerializer.Deserialize<RollbackRequest>(request.PayloadJson);
+                        if (stReq == null || string.IsNullOrWhiteSpace(stReq.ProjectId) || string.IsNullOrWhiteSpace(stReq.RevisionId))
+                        {
+                            throw new ArgumentException("Parametri non validi per la preparazione del rollback.");
+                        }
+                        var stResp = await DriveService.StageRollbackRevisionAsync(
+                            stReq.ProjectId,
+                            stReq.RevisionId,
+                            stReq.User,
+                            stReq.Machine,
+                            ct,
+                            progressCallback);
+                        return new IpcResponse
+                        {
+                            RequestId = request.RequestId,
+                            Success = stResp.Success,
+                            DataJson = JsonSerializer.Serialize(stResp)
                         };
 
                     case IpcCommand.RollbackProjectVersion:

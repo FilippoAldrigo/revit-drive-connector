@@ -12,6 +12,7 @@ using RevitDriveConnector.Addin.Services;
 using RevitDriveConnector.Core.IPC;
 using RevitDriveConnector.Core.Localization;
 using RevitDriveConnector.Core.Models;
+using RevitDriveConnector.Core.Utils;
 
 namespace RevitDriveConnector.Addin.UI
 {
@@ -254,6 +255,28 @@ namespace RevitDriveConnector.Addin.UI
                 }
                 else
                 {
+                    string candidateProjectDir = !string.IsNullOrWhiteSpace(SelectedProject.LocalCachePath)
+                        ? SelectedProject.LocalCachePath
+                        : Path.Combine(AppConfig.Load().LocalCachePath, SelectedProject.Name);
+                    var pendingUpload = CentralSnapshotHelper.ReadPendingUpload(candidateProjectDir);
+                    if (pendingUpload != null)
+                    {
+                        var askPending = MessageBox.Show(
+                            $"È stata rilevata una sincronizzazione locale precedente di '{pendingUpload.User}' (basata su v{pendingUpload.ExpectedBaseVersion}) non ancora caricata su Google Drive.\n\n" +
+                            "Scaricando la versione aggiornata da Google Drive, lo stato pendente locale verrà scartato (consigliato poi aprire con 'Crea nuovo locale').\n\n" +
+                            "Vuoi scartare lo stato pendente e riallineare il progetto da Google Drive?",
+                            "Drive Connector - Upload Pendente Rilevato",
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Warning);
+
+                        if (askPending != MessageBoxResult.Yes)
+                        {
+                            TxtStatus.Text = Loc.Tr("Common_Cancel");
+                            BtnOpen.IsEnabled = true;
+                            return;
+                        }
+                    }
+
                     var prepReq = new
                     {
                         ProjectId = SelectedProject.Id,
@@ -267,6 +290,11 @@ namespace RevitDriveConnector.Addin.UI
                         Command = IpcCommand.DownloadAndPrepareProject,
                         PayloadJson = JsonSerializer.Serialize(prepReq)
                     }, timeoutMs: 1800000, progressCallback: ReportProgress));
+
+                    if (resp.Success && pendingUpload != null)
+                    {
+                        CentralSnapshotHelper.ClearPendingUpload(candidateProjectDir);
+                    }
                 }
 
                 if (!resp.Success || string.IsNullOrEmpty(resp.DataJson))
@@ -291,22 +319,51 @@ namespace RevitDriveConnector.Addin.UI
                 Directory.CreateDirectory(localDir);
 
                 string username = _uiapp.Application.Username;
-                string localFilePath = Path.Combine(localDir, $"{SelectedProject.Name}_{username}.rvt");
+                var openDocPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (Autodesk.Revit.DB.Document openDoc in _uiapp.Application.Documents)
+                {
+                    if (!string.IsNullOrWhiteSpace(openDoc.PathName))
+                    {
+                        try { openDocPaths.Add(Path.GetFullPath(openDoc.PathName)); } catch { }
+                    }
+                }
+
+                string localFilePath = WorksharingCompatibilityService.ResolveActiveLocalFilePath(localDir, SelectedProject.Name, username, openDocPaths);
 
                 var centralModelPath = ModelPathUtils.ConvertUserVisiblePathToModelPath(centralPath);
                 var localModelPath = ModelPathUtils.ConvertUserVisiblePathToModelPath(localFilePath);
 
-                // 1. Se il file locale è già aperto in Revit, portiamolo in primo piano ed eseguiamo ReloadLatest
+                // 1. Se il file locale è già aperto in Revit, verifica la compatibilità o ricarica in sicurezza
                 foreach (Autodesk.Revit.DB.Document openDoc in _uiapp.Application.Documents)
                 {
                     if (string.Equals(openDoc.PathName, localFilePath, StringComparison.OrdinalIgnoreCase))
                     {
+                        var openCompat = WorksharingCompatibilityService.InspectLocalCompatibility(localFilePath, centralPath, projectDir);
+                        if (!openCompat.IsCompatible)
+                        {
+                            MessageBox.Show(
+                                $"La copia locale attualmente aperta è incompatibile con il centrale aggiornato ({openCompat.Reason}).\n\n" +
+                                "Salva eventuali modifiche con 'File → Salva con nome', chiudi il file e riaprilo con 'Crea nuovo locale' spuntato.",
+                                Loc.Tr("Ribbon_TabName"),
+                                MessageBoxButton.OK,
+                                MessageBoxImage.Warning);
+                            BtnOpen.IsEnabled = true;
+                            return;
+                        }
+
                         Autodesk.Revit.UI.TaskDialog.Show(Loc.Tr("Ribbon_TabName"), Loc.Tr("Open_LocalAlreadyOpen"));
                         try
                         {
+                            SynchronizationCoordinator.SuppressNextReloadAlignment = true;
                             openDoc.ReloadLatest(new Autodesk.Revit.DB.ReloadLatestOptions());
+                            WorksharingCompatibilityService.WriteLocalLineageSidecar(localFilePath, centralPath, projectDir);
+                            SynchronizationCoordinator.RefreshOpenDocumentLineage(openDoc, centralPath);
                         }
                         catch { }
+                        finally
+                        {
+                            SynchronizationCoordinator.SuppressNextReloadAlignment = false;
+                        }
                         DialogResult = true;
                         Close();
                         return;
@@ -329,7 +386,7 @@ namespace RevitDriveConnector.Addin.UI
                                 ProjectId = SelectedProject.Name,
                                 User = username,
                                 Machine = Environment.MachineName,
-                                TimeoutSeconds = 90
+                                TimeoutSeconds = 180
                             })
                         }, timeoutMs: 25000);
 
@@ -373,29 +430,38 @@ namespace RevitDriveConnector.Addin.UI
                             if (!centralInfo.IsWorkshared)
                             {
                                 var openOpts = new OpenOptions();
-                                var tempDoc = _uiapp.Application.OpenDocumentFile(centralModelPath, openOpts);
-                                if (!tempDoc.IsWorkshared)
-                                {
-                                    tempDoc.EnableWorksharing("Shared Levels and Grids", "Workset1");
-                                }
-                                var saveOpts = new SaveAsOptions { OverwriteExistingFile = true };
-                                var wsOpts = new WorksharingSaveAsOptions { SaveAsCentral = true };
-                                saveOpts.SetWorksharingOptions(wsOpts);
-                                tempDoc.SaveAs(centralPath, saveOpts);
+                                Document tempDoc;
+                                SynchronizationCoordinator.AllowInternalCentralAccess = true;
                                 try
                                 {
-                                    var relOpts = new RelinquishOptions(true)
+                                    tempDoc = _uiapp.Application.OpenDocumentFile(centralModelPath, openOpts);
+                                    if (!tempDoc.IsWorkshared)
                                     {
-                                        StandardWorksets = true,
-                                        ViewWorksets = true,
-                                        FamilyWorksets = true,
-                                        UserWorksets = true,
-                                        CheckedOutElements = true
-                                    };
-                                    WorksharingUtils.RelinquishOwnership(tempDoc, relOpts, new TransactWithCentralOptions());
+                                        tempDoc.EnableWorksharing("Shared Levels and Grids", "Workset1");
+                                    }
+                                    var saveOpts = new SaveAsOptions { OverwriteExistingFile = true };
+                                    var wsOpts = new WorksharingSaveAsOptions { SaveAsCentral = true };
+                                    saveOpts.SetWorksharingOptions(wsOpts);
+                                    tempDoc.SaveAs(centralPath, saveOpts);
+                                    try
+                                    {
+                                        var relOpts = new RelinquishOptions(true)
+                                        {
+                                            StandardWorksets = true,
+                                            ViewWorksets = true,
+                                            FamilyWorksets = true,
+                                            UserWorksets = true,
+                                            CheckedOutElements = true
+                                        };
+                                        WorksharingUtils.RelinquishOwnership(tempDoc, relOpts, new TransactWithCentralOptions());
+                                    }
+                                    catch { }
+                                    tempDoc.Close(false);
                                 }
-                                catch { }
-                                tempDoc.Close(false);
+                                finally
+                                {
+                                    SynchronizationCoordinator.AllowInternalCentralAccess = false;
+                                }
 
                                 var uploadResp = await _ipcClient.SendRequestAsync(new IpcRequest
                                 {
@@ -407,7 +473,8 @@ namespace RevitDriveConnector.Addin.UI
                                         LockToken = lockToken,
                                         User = username,
                                         ExpectedBaseVersion = integrity.CloudVersion,
-                                        ExpectedBaseHash = integrity.ExpectedHash
+                                        ExpectedBaseHash = integrity.ExpectedHash,
+                                        IsNewCentralEpoch = true
                                     })
                                 }, timeoutMs: 180000);
                                 lockReleasedByUpload = true;
@@ -447,41 +514,39 @@ namespace RevitDriveConnector.Addin.UI
                     Console.WriteLine($"[OpenProjectWindow] Central check warning: {ex.Message}");
                 }
 
-                string localBackupDir = Path.Combine(localDir, $"{SelectedProject.Name}_{username}_backup");
                 bool shouldCreateNew = ChkCreateNewLocal.IsChecked == true || !File.Exists(localFilePath);
+
+                if (!shouldCreateNew)
+                {
+                    var compat = WorksharingCompatibilityService.InspectLocalCompatibility(localFilePath, centralPath, projectDir);
+                    if (!compat.IsCompatible)
+                    {
+                        AppLogger.Info("OpenProjectWindow", $"Copia locale incompatibile sostituita automaticamente ({compat.Reason}).");
+                        shouldCreateNew = true;
+                    }
+                }
 
                 if (shouldCreateNew)
                 {
-                    SafeDeleteFileAndDirectory(localFilePath, localBackupDir);
+                    localFilePath = WorksharingCompatibilityService.CreateOrReplaceCompatibleLocal(
+                        centralPath,
+                        localDir,
+                        SelectedProject.Name,
+                        username,
+                        projectDir,
+                        openDocPaths,
+                        out string? rescuedDesktopCopyPath);
+                    localModelPath = ModelPathUtils.ConvertUserVisiblePathToModelPath(localFilePath);
 
-                    int suffix = 1;
-                    while (File.Exists(localFilePath) || Directory.Exists(localBackupDir))
+                    if (!string.IsNullOrEmpty(rescuedDesktopCopyPath))
                     {
-                        localFilePath = Path.Combine(localDir, $"{SelectedProject.Name}_{username}_{suffix}.rvt");
-                        localBackupDir = Path.Combine(localDir, $"{SelectedProject.Name}_{username}_{suffix}_backup");
-                        localModelPath = ModelPathUtils.ConvertUserVisiblePathToModelPath(localFilePath);
-                        suffix++;
-                    }
-
-                    WorksharingUtils.CreateNewLocal(centralModelPath, localModelPath);
-                }
-                else
-                {
-                    try
-                    {
-                        var localInfo = BasicFileInfo.Extract(localFilePath);
-                        if (!localInfo.IsWorkshared || !string.Equals(localInfo.CentralPath, centralPath, StringComparison.OrdinalIgnoreCase))
-                        {
-                            SafeDeleteFileAndDirectory(localFilePath, localBackupDir);
-                            WorksharingUtils.CreateNewLocal(centralModelPath, localModelPath);
-                            shouldCreateNew = true;
-                        }
-                    }
-                    catch
-                    {
-                        SafeDeleteFileAndDirectory(localFilePath, localBackupDir);
-                        WorksharingUtils.CreateNewLocal(centralModelPath, localModelPath);
-                        shouldCreateNew = true;
+                        MessageBox.Show(
+                            "La precedente copia locale risultava non allineata al modello centrale ed aveva modifiche locali non sincronizzate.\n\n" +
+                            $"Per non farti perdere nulla, è stata salvata una copia di sicurezza sul Desktop:\n{rescuedDesktopCopyPath}\n\n" +
+                            "Ora verrà aperta la nuova copia locale allineata e compatibile.",
+                            Loc.Tr("Ribbon_TabName"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
                     }
                 }
 
@@ -496,7 +561,15 @@ namespace RevitDriveConnector.Addin.UI
                 Close();
 
                 RecentFilesService.RegisterInRevitRecentFiles(_uiapp.Application.VersionNumber, localFilePath);
-                _uiapp.OpenAndActivateDocument(localModelPath, finalOpenOpts, false);
+                SynchronizationCoordinator.SuppressNextOpenIntercept = true;
+                try
+                {
+                    _uiapp.OpenAndActivateDocument(localModelPath, finalOpenOpts, false);
+                }
+                finally
+                {
+                    SynchronizationCoordinator.SuppressNextOpenIntercept = false;
+                }
 
                 if (!shouldCreateNew)
                 {
@@ -507,6 +580,8 @@ namespace RevitDriveConnector.Addin.UI
                         {
                             SynchronizationCoordinator.SuppressNextReloadAlignment = true;
                             openedDoc.ReloadLatest(new Autodesk.Revit.DB.ReloadLatestOptions());
+                            WorksharingCompatibilityService.WriteLocalLineageSidecar(localFilePath, centralPath, projectDir);
+                            SynchronizationCoordinator.RefreshOpenDocumentLineage(openedDoc, centralPath);
                         }
                     }
                     catch (Exception reloadEx)

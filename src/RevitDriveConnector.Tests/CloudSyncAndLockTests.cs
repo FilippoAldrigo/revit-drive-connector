@@ -119,6 +119,53 @@ namespace RevitDriveConnector.Tests
         }
 
         [Fact]
+        public async Task PendingLocalUpload_DetectsConflictAndProtectsCentralWhenTeammateAdvancedVersion()
+        {
+            var fakeDrive = new FakeDriveHttpHandler();
+            var (svcA, cacheA) = CreateTestService(fakeDrive);
+            var (svcB, cacheB) = CreateTestService(fakeDrive);
+
+            try
+            {
+                string projDirA = Path.Combine(cacheA, "HospitalConflict");
+                string centralA = Path.Combine(projDirA, "Central", "HospitalConflict_Central.rvt");
+                Directory.CreateDirectory(Path.GetDirectoryName(centralA)!);
+                await File.WriteAllTextAsync(centralA, "V1");
+
+                // User A publishes v1
+                await svcA.CreateCloudProjectAsync("HospitalConflict", centralA, "Filippo");
+
+                // User B downloads v1 and uploads v2
+                string centralB = await svcB.DownloadAndPrepareProjectAsync("HospitalConflict");
+                await File.WriteAllTextAsync(centralB, "V2_ByFrancesco");
+                await svcB.UploadProjectChangesAsync("HospitalConflict", centralB, "Francesco", expectedBaseVersion: 1);
+
+                // User A mutates local Central and has pending_upload.json still anchored to v1
+                await File.WriteAllTextAsync(centralA, "V2_LocalPendingByFilippo");
+                CentralSnapshotHelper.MarkPendingUpload(projDirA, new PendingUploadMarker
+                {
+                    ProjectId = "HospitalConflict",
+                    CentralPath = centralA,
+                    User = "Filippo",
+                    ExpectedBaseVersion = 1,
+                    LastError = "CONFLITTO RILEVATO"
+                });
+
+                var integrity = await svcA.VerifyIntegrityAndAlignAsync("HospitalConflict", "Filippo");
+                Assert.False(integrity.IsAligned);
+                Assert.True(integrity.HasPendingLocalUpload);
+                Assert.False(integrity.PendingUploadCanRetryDirectly);
+                Assert.Equal(2, integrity.CloudVersion);
+                Assert.Equal("V2_LocalPendingByFilippo", await File.ReadAllTextAsync(centralA));
+            }
+            finally
+            {
+                if (Directory.Exists(cacheA)) Directory.Delete(cacheA, true);
+                if (Directory.Exists(cacheB)) Directory.Delete(cacheB, true);
+            }
+        }
+
+        [Fact]
         public async Task OptimisticConcurrency_BlocksOverwriteWhenTeammateAlreadyAdvancedVersion()
         {
             var fakeDrive = new FakeDriveHttpHandler();

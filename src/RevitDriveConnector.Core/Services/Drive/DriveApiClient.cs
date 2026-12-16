@@ -60,7 +60,8 @@ namespace RevitDriveConnector.Core.Services.Drive
                 1 => 1000,
                 2 => 2200,
                 3 => 4500,
-                _ => 8000
+                4 => 7500,
+                _ => 10000
             };
 
             int jitter = Random.Shared.Next(0, 250);
@@ -334,7 +335,7 @@ namespace RevitDriveConnector.Core.Services.Drive
             byte[] buffer = new byte[Math.Min(chunkSize, (int)Math.Min(totalLength, int.MaxValue))];
             long offset = 0;
             long reportedBytes = 0;
-            const int maxChunkFailures = 6;
+            const int maxChunkFailures = 8;
             int consecutiveFailures = 0;
 
             while (offset < totalLength)
@@ -404,7 +405,7 @@ namespace RevitDriveConnector.Core.Services.Drive
                         putResp.Dispose();
                         await Task.Delay(waitMs, ct);
 
-                        var (completed, serverOffset, completedItem) = await QueryUploadStatusAsync(uploadUri, totalLength, ct);
+                        var (completed, serverOffset, completedItem) = await QueryUploadStatusAsync(uploadUri, totalLength, offset, ct);
                         if (completed)
                         {
                             if (totalLength > reportedBytes) onBytesDelta?.Invoke(totalLength - reportedBytes);
@@ -430,7 +431,7 @@ namespace RevitDriveConnector.Core.Services.Drive
                     AppLogger.Warn("DriveApiClient", $"Errore rete su chunk upload a offset {offset}/{totalLength}; ripresa {consecutiveFailures}/{maxChunkFailures} tra {waitMs}ms.", ex);
                     await Task.Delay(waitMs, ct);
 
-                    var (completed, serverOffset, completedItem) = await QueryUploadStatusAsync(uploadUri, totalLength, ct);
+                    var (completed, serverOffset, completedItem) = await QueryUploadStatusAsync(uploadUri, totalLength, offset, ct);
                     if (completed)
                     {
                         if (totalLength > reportedBytes) onBytesDelta?.Invoke(totalLength - reportedBytes);
@@ -446,6 +447,7 @@ namespace RevitDriveConnector.Core.Services.Drive
         private async Task<(bool Completed, long NextOffset, DriveFileItem? Item)> QueryUploadStatusAsync(
             Uri uploadUri,
             long totalLength,
+            long fallbackOffset,
             CancellationToken ct)
         {
             try
@@ -474,7 +476,7 @@ namespace RevitDriveConnector.Core.Services.Drive
                 AppLogger.Warn("DriveApiClient", "Query stato upload resumable non riuscita", ex);
             }
 
-            return (false, 0, null);
+            return (false, fallbackOffset, null);
         }
 
         private static long ParseNextOffsetFrom308(HttpResponseMessage resp, long fallback)

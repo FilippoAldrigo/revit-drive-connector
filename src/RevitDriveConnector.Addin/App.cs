@@ -48,6 +48,8 @@ namespace RevitDriveConnector.Addin
                 CreateRibbonTabAndButtons(application);
 
                 // Registra gli handler per gli eventi di sincronizzazione e ricarica
+                application.ControlledApplication.DocumentOpening += SynchronizationCoordinator.OnDocumentOpening;
+                application.ControlledApplication.DocumentSaving += SynchronizationCoordinator.OnDocumentSaving;
                 application.ControlledApplication.DocumentSynchronizingWithCentral += SynchronizationCoordinator.OnDocumentSynchronizingWithCentral;
                 application.ControlledApplication.DocumentSynchronizedWithCentral += SynchronizationCoordinator.OnDocumentSynchronizedWithCentral;
                 application.ControlledApplication.DocumentReloadingLatest += SynchronizationCoordinator.OnDocumentReloadingLatest;
@@ -74,6 +76,12 @@ namespace RevitDriveConnector.Addin
 
         private static bool _pendingAutoReload = false;
         private static Document? _pendingDocToReload = null;
+        private static (string CentralPath, string ProjectDir, string ProjectId, string Reason)? _pendingAutoHealOpen = null;
+
+        public static void QueueAutoHealLocalOpen(string centralPath, string projectDir, string projectId, string reason)
+        {
+            _pendingAutoHealOpen = (centralPath, projectDir, projectId, reason);
+        }
 
         private void OnDocumentOpened(object? sender, DocumentOpenedEventArgs e)
         {
@@ -146,10 +154,14 @@ namespace RevitDriveConnector.Addin
 
         private void OnDocumentReloadedLatest(object? sender, DocumentReloadedLatestEventArgs e)
         {
-            LiveElementLockService.IsSyncOrReloadActive = false;
+            if (!SynchronizationCoordinator.IsSynchronizingWithCentral)
+            {
+                LiveElementLockService.IsSyncOrReloadActive = false;
+            }
             if (e.Document != null && e.Document.IsWorkshared)
             {
                 string centralPath = SynchronizationCoordinator.GetCentralModelPath(e.Document);
+                SynchronizationCoordinator.RefreshOpenDocumentLineage(e.Document, centralPath);
                 if (SynchronizationCoordinator.IsDriveManagedPath(centralPath))
                 {
                     string projectId = SynchronizationCoordinator.ExtractProjectName(centralPath);
@@ -162,6 +174,68 @@ namespace RevitDriveConnector.Addin
         {
             if (sender is UIApplication uiapp)
             {
+                if (_pendingAutoHealOpen.HasValue)
+                {
+                    var heal = _pendingAutoHealOpen.Value;
+                    _pendingAutoHealOpen = null;
+                    try
+                    {
+                        string localDir = Path.Combine(heal.ProjectDir, "Local");
+                        string username = uiapp.Application.Username;
+                        var openDocPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (Document d in uiapp.Application.Documents)
+                        {
+                            if (!string.IsNullOrWhiteSpace(d.PathName))
+                            {
+                                try { openDocPaths.Add(Path.GetFullPath(d.PathName)); } catch { }
+                            }
+                        }
+
+                        string newLocalPath = WorksharingCompatibilityService.CreateOrReplaceCompatibleLocal(
+                            heal.CentralPath,
+                            localDir,
+                            heal.ProjectId,
+                            username,
+                            heal.ProjectDir,
+                            openDocPaths,
+                            out string? rescuedCopy);
+
+                        if (!string.IsNullOrEmpty(rescuedCopy))
+                        {
+                            System.Windows.MessageBox.Show(
+                                $"La precedente copia locale di '{heal.ProjectId}' non era più compatibile con il modello centrale ({heal.Reason}) e aveva modifiche locali non sincronizzate.\n\n" +
+                                $"È stata salvata una copia di sicurezza sul Desktop:\n{rescuedCopy}\n\n" +
+                                "Ora verrà aperta una nuova copia locale compatibile e aggiornata.",
+                                Loc.Tr("Ribbon_TabName"),
+                                System.Windows.MessageBoxButton.OK,
+                                System.Windows.MessageBoxImage.Information);
+                        }
+
+                        var openOpts = new OpenOptions { DetachFromCentralOption = DetachFromCentralOption.DoNotDetach };
+                        var localModelPath = ModelPathUtils.ConvertUserVisiblePathToModelPath(newLocalPath);
+                        SynchronizationCoordinator.ActiveProjectId = heal.ProjectId;
+                        SynchronizationCoordinator.SuppressNextAutoReload = true;
+                        RecentFilesService.RegisterInRevitRecentFiles(uiapp.Application.VersionNumber, newLocalPath);
+                        SynchronizationCoordinator.SuppressNextOpenIntercept = true;
+                        try
+                        {
+                            uiapp.OpenAndActivateDocument(localModelPath, openOpts, false);
+                        }
+                        finally
+                        {
+                            SynchronizationCoordinator.SuppressNextOpenIntercept = false;
+                        }
+                    }
+                    catch (Exception healEx)
+                    {
+                        System.Windows.MessageBox.Show(
+                            $"{Loc.Tr("Open_LocalIncompatibleNotice")}\n\nDettaglio: {healEx.Message}",
+                            Loc.Tr("Ribbon_TabName"),
+                            System.Windows.MessageBoxButton.OK,
+                            System.Windows.MessageBoxImage.Warning);
+                    }
+                }
+
                 if (_pendingAutoReload && _pendingDocToReload != null && _pendingDocToReload.IsValidObject)
                 {
                     _pendingAutoReload = false;
@@ -172,8 +246,18 @@ namespace RevitDriveConnector.Addin
                     {
                         if (doc.IsWorkshared && !doc.IsDetached)
                         {
-                            // Allinea prima il modello centrale nella cache locale scaricando eventuali novità da Google Drive
-                            bool aligned = SynchronizationCoordinator.AlignCentralFromCloudSync(doc);
+                            bool aligned;
+                            if (SynchronizationCoordinator.CentralAlreadyAlignedForOpening)
+                            {
+                                SynchronizationCoordinator.CentralAlreadyAlignedForOpening = false;
+                                aligned = true;
+                            }
+                            else
+                            {
+                                // Allinea prima il modello centrale nella cache locale scaricando eventuali novità da Google Drive
+                                aligned = SynchronizationCoordinator.AlignCentralFromCloudSync(doc);
+                            }
+
                             if (aligned)
                             {
                                 try
@@ -181,6 +265,11 @@ namespace RevitDriveConnector.Addin
                                     SynchronizationCoordinator.SuppressNextReloadAlignment = true;
                                     LiveElementLockService.IsSyncOrReloadActive = true;
                                     doc.ReloadLatest(new ReloadLatestOptions());
+                                    string cPath = SynchronizationCoordinator.GetCentralModelPath(doc);
+                                    string pId = SynchronizationCoordinator.ExtractProjectName(cPath);
+                                    string pDir = Path.Combine(AppConfig.Load().LocalCachePath, pId);
+                                    WorksharingCompatibilityService.WriteLocalLineageSidecar(doc.PathName, cPath, pDir);
+                                    SynchronizationCoordinator.RefreshOpenDocumentLineage(doc, cPath);
                                 }
                                 finally
                                 {
@@ -218,6 +307,8 @@ namespace RevitDriveConnector.Addin
         {
             try
             {
+                application.ControlledApplication.DocumentOpening -= SynchronizationCoordinator.OnDocumentOpening;
+                application.ControlledApplication.DocumentSaving -= SynchronizationCoordinator.OnDocumentSaving;
                 application.ControlledApplication.DocumentSynchronizingWithCentral -= SynchronizationCoordinator.OnDocumentSynchronizingWithCentral;
                 application.ControlledApplication.DocumentSynchronizedWithCentral -= SynchronizationCoordinator.OnDocumentSynchronizedWithCentral;
                 application.ControlledApplication.DocumentReloadingLatest -= SynchronizationCoordinator.OnDocumentReloadingLatest;

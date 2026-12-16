@@ -731,12 +731,37 @@ namespace RevitDriveConnector.Core.Services.Drive
                     if (fName.EndsWith(".slog", StringComparison.OrdinalIgnoreCase)) continue;
                     if (!kvp.Value.Contains(fName))
                     {
-                        try
+                        bool deleted = false;
+                        Exception? lastDelEx = null;
+                        for (int attempt = 0; attempt < 3; attempt++)
                         {
-                            File.Delete(existingFile);
-                            FileHashCache.InvalidateFile(existingFile);
+                            try
+                            {
+                                File.SetAttributes(existingFile, FileAttributes.Normal);
+                                File.Delete(existingFile);
+                                FileHashCache.InvalidateFile(existingFile);
+                                deleted = true;
+                                break;
+                            }
+                            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                            {
+                                lastDelEx = ex;
+                                if (attempt < 2)
+                                {
+                                    await Task.Delay(150, ct);
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                lastDelEx = ex;
+                                break;
+                            }
                         }
-                        catch { }
+
+                        if (!deleted && lastDelEx != null)
+                        {
+                            AppLogger.Warn("CloudProjectSyncService", $"Impossibile eliminare file obsoleto in Central '{existingFile}': {lastDelEx.Message}");
+                        }
                     }
                 }
             }
@@ -820,7 +845,9 @@ namespace RevitDriveConnector.Core.Services.Drive
             string? expectedBaseHash = null,
             bool isInitialCreate = false,
             CancellationToken ct = default,
-            Action<TransferProgressInfo>? progressCallback = null)
+            Action<TransferProgressInfo>? progressCallback = null,
+            string? activeLockToken = null,
+            bool isNewCentralEpoch = false)
         {
             ct.ThrowIfCancellationRequested();
             await _auth.EnsureConnectedAsync(allowInteractiveLogin: isInitialCreate, ct);
@@ -941,11 +968,52 @@ namespace RevitDriveConnector.Core.Services.Drive
             var centralFileInfo = new FileInfo(localCentralFilePath);
             long cloudOldVersion = cloudOldManifest?.Version ?? 0;
 
+            string? backupDir = RevitBackupInspector.FindCentralBackupDir(localCentralDir, projectName);
+            var currentEpisodes = RevitBackupInspector.ExtractEpisodesFromBackupDir(backupDir);
+            var mergedHistory = new Dictionary<int, string>();
+            if (!isInitialCreate && !isNewCentralEpoch)
+            {
+                if (localOldManifest?.EpisodeHistory != null)
+                {
+                    foreach (var kvp in localOldManifest.EpisodeHistory) mergedHistory[kvp.Key] = kvp.Value;
+                }
+                if (cloudOldManifest?.EpisodeHistory != null)
+                {
+                    foreach (var kvp in cloudOldManifest.EpisodeHistory) mergedHistory[kvp.Key] = kvp.Value;
+                }
+            }
+            foreach (var kvp in currentEpisodes)
+            {
+                mergedHistory[kvp.Key] = kvp.Value.ToString("D");
+            }
+            if (mergedHistory.Count > 500)
+            {
+                mergedHistory = mergedHistory
+                    .OrderByDescending(kv => kv.Key)
+                    .Take(500)
+                    .ToDictionary(kv => kv.Key, kv => kv.Value);
+            }
+
+            int? latestEpisodeVer = currentEpisodes.Count > 0 ? currentEpisodes.Keys.Max() : null;
+            string? latestEpisodeGuid = latestEpisodeVer.HasValue ? currentEpisodes[latestEpisodeVer.Value].ToString("D") : null;
+            string epochId = (isInitialCreate || isNewCentralEpoch)
+                ? Guid.NewGuid().ToString("N")
+                : (!string.IsNullOrWhiteSpace(cloudOldManifest?.CentralEpochId)
+                    ? cloudOldManifest.CentralEpochId!
+                    : (!string.IsNullOrWhiteSpace(localOldManifest?.CentralEpochId)
+                        ? localOldManifest.CentralEpochId!
+                        : $"legacy-{cloudFolderId}"));
+
             var manifest = new ProjectManifest
             {
                 ProjectId = localOldManifest?.ProjectId ?? projectName,
                 ProjectName = projectName,
                 CloudFolderId = cloudFolderId,
+                CentralRvtName = Path.GetFileName(localCentralFilePath),
+                CentralEpochId = epochId,
+                CentralEpisodeVersion = latestEpisodeVer,
+                CentralEpisodeGuid = latestEpisodeGuid,
+                EpisodeHistory = mergedHistory.Count > 0 ? mergedHistory : null,
                 LastSyncUtc = DateTime.UtcNow,
                 LastSyncUser = user,
                 LastSyncMachine = Environment.MachineName,
@@ -968,14 +1036,46 @@ namespace RevitDriveConnector.Core.Services.Drive
             }
 
             string manifestJson = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
-            await File.WriteAllTextAsync(localManifestFile, manifestJson, ct);
-            FileHashCache.SaveProjectCache(localProjectDir, centralFiles);
+
+            async Task PreMutationFencingAsync(CancellationToken token)
+            {
+                if (isInitialCreate) return;
+
+                if (!string.IsNullOrWhiteSpace(activeLockToken))
+                {
+                    var (stillMine, lockReason) = await _locks.VerifyLockOwnershipAsync(projectName, activeLockToken, user, token);
+                    if (!stillMine)
+                    {
+                        throw new InvalidOperationException(lockReason);
+                    }
+                    await _locks.HeartbeatProjectLockAsync(projectName, activeLockToken, user, 180, token);
+                }
+
+                var (latestCloud, _) = await TryGetCloudManifestFromFolderAsync(cloudFolderId, token);
+                if (latestCloud != null && cloudOldManifest != null && latestCloud.Version != cloudOldManifest.Version)
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLITTO RILEVATO: il modello su Google Drive è stato aggiornato alla v{latestCloud.Version} da '{latestCloud.LastSyncUser}' durante la preparazione dell'upload. Caricamento annullato per evitare sovrascritture.");
+                }
+            }
 
             AppLogger.Info("CloudProjectSyncService", $"Avvio upload progetto '{projectName}' v{manifest.Version} su Drive ({cloudFolderId})...");
             var tracker = new TransferProgressTracker("Caricamento su Google Drive", progressCallback);
-            await UploadCloudFolderTreeAsync(localProjectDir, cloudFolderId, fileHashMap, tracker, ct);
+            await UploadCloudFolderTreeAsync(
+                localProjectDir,
+                cloudFolderId,
+                fileHashMap,
+                tracker,
+                ct,
+                deleteMissingOverride: null,
+                deferredManifestJson: manifestJson,
+                preMutationFencingAsync: isInitialCreate ? null : PreMutationFencingAsync);
 
-            // Only clear pending upload marker AFTER Drive has received all files + final manifest.json!
+            // Only update local manifest.json, hash cache, and clear pending_upload AFTER cloud commit succeeds!
+            string tempLocalManifest = localManifestFile + ".tmp." + Guid.NewGuid().ToString("N");
+            await File.WriteAllTextAsync(tempLocalManifest, manifestJson, ct);
+            File.Move(tempLocalManifest, localManifestFile, true);
+            FileHashCache.SaveProjectCache(localProjectDir, centralFiles);
             CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
             AppLogger.Info("CloudProjectSyncService", $"Progetto '{projectName}' sincronizzato su Google Drive (v{manifest.Version}) da {user}.");
         }
@@ -986,23 +1086,47 @@ namespace RevitDriveConnector.Core.Services.Drive
             Dictionary<string, (string Md5, string Sha256, FileInfo Info)> precomputedHashes,
             TransferProgressTracker tracker,
             CancellationToken ct,
-            bool? deleteMissingOverride = null)
+            bool? deleteMissingOverride = null,
+            string? deferredManifestJson = null,
+            Func<CancellationToken, Task>? preMutationFencingAsync = null)
         {
             var uploads = new List<UploadPlanItem>();
             var deletions = new List<(string FileId, string ParentFolderId)>();
-            UploadPlanItem? deferredManifest = null;
+            string? existingManifestId = null;
+            var duplicateManifestIds = new List<string>();
 
-            await CollectUploadPlanAsync(rootLocalDir, rootCloudFolderId, isInsideCentral: false, deleteMissingOverride, precomputedHashes, uploads, deletions, item => deferredManifest = item, ct);
+            await CollectUploadPlanAsync(
+                rootLocalDir,
+                rootCloudFolderId,
+                isInsideCentral: false,
+                deleteMissingOverride,
+                precomputedHashes,
+                uploads,
+                deletions,
+                (mfId, dupIds) =>
+                {
+                    existingManifestId = mfId;
+                    duplicateManifestIds = dupIds;
+                },
+                ct);
 
-            int totalFiles = uploads.Count + (deferredManifest != null ? 1 : 0);
-            long totalBytes = uploads.Sum(u => u.FileSize) + (deferredManifest?.FileSize ?? 0);
+            byte[]? manifestBytes = !string.IsNullOrEmpty(deferredManifestJson)
+                ? Encoding.UTF8.GetBytes(deferredManifestJson)
+                : null;
+
+            int totalFiles = uploads.Count + (manifestBytes != null ? 1 : 0);
+            long totalBytes = uploads.Sum(u => u.FileSize) + (manifestBytes?.Length ?? 0);
             tracker.SetTotals(totalFiles, totalBytes);
 
-            // Upload all data files concurrently (max 4 streams; large files use 8 MB resumable chunks)
-            if (uploads.Count > 0)
+            // Phase 1: Upload brand-new immutable files (.rws / new numbered .dat) before touching existing files
+            var immutableNewUploads = uploads.Where(u => string.IsNullOrEmpty(u.ExistingFileId)).ToList();
+            var mutableExistingUploads = uploads.Where(u => !string.IsNullOrEmpty(u.ExistingFileId)).ToList();
+
+            async Task RunUploadBatchAsync(List<UploadPlanItem> batch)
             {
+                if (batch.Count == 0) return;
                 using var sem = new SemaphoreSlim(4);
-                var tasks = uploads.Select(async item =>
+                var tasks = batch.Select(async item =>
                 {
                     await sem.WaitAsync(ct);
                     try
@@ -1020,19 +1144,44 @@ namespace RevitDriveConnector.Core.Services.Drive
                 await Task.WhenAll(tasks);
             }
 
-            // Clean removed files inside Central
-            foreach (var del in deletions)
+            await RunUploadBatchAsync(immutableNewUploads);
+
+            // Phase 2: Pre-mutation fencing check (re-verify lock & cloud version before mutating Central.rvt / manifest.json)
+            if (preMutationFencingAsync != null)
             {
-                ct.ThrowIfCancellationRequested();
-                try { await _api.DeleteOrTrashFileAsync(del.FileId, del.ParentFolderId, ct); } catch { }
+                await preMutationFencingAsync(ct);
             }
 
-            // Commit manifest.json LAST so teammates never observe a half-uploaded version!
-            if (deferredManifest != null)
+            // Phase 3: Upload updated existing files (Central.rvt, volatile .dat, .sis)
+            await RunUploadBatchAsync(mutableExistingUploads);
+
+            // Phase 4: Commit manifest.json LAST so teammates never observe a half-uploaded version!
+            if (manifestBytes != null)
             {
-                tracker.SetCurrentFile(deferredManifest.FileName);
-                await ExecuteUploadItemAsync(deferredManifest, tracker, ct);
+                tracker.SetCurrentFile("manifest.json");
+                using (var mfStream = new MemoryStream(manifestBytes))
+                {
+                    if (!string.IsNullOrEmpty(existingManifestId))
+                    {
+                        await _api.UpdateFileContentAsync(existingManifestId, mfStream, ct, delta => tracker.AddBytes(delta));
+                    }
+                    else
+                    {
+                        await _api.CreateAndUploadFileAsync("manifest.json", rootCloudFolderId, mfStream, ct, delta => tracker.AddBytes(delta));
+                    }
+                }
+                foreach (var dupId in duplicateManifestIds)
+                {
+                    try { await _api.DeleteOrTrashFileAsync(dupId, rootCloudFolderId, ct); } catch { }
+                }
                 tracker.MarkFileCompleted();
+            }
+
+            // Phase 5: Clean removed files inside Central ONLY AFTER manifest.json has committed!
+            foreach (var del in deletions)
+            {
+                if (ct.IsCancellationRequested) break;
+                try { await _api.DeleteOrTrashFileAsync(del.FileId, del.ParentFolderId, ct); } catch { }
             }
         }
 
@@ -1054,7 +1203,7 @@ namespace RevitDriveConnector.Core.Services.Drive
             Dictionary<string, (string Md5, string Sha256, FileInfo Info)> precomputedHashes,
             List<UploadPlanItem> uploads,
             List<(string FileId, string ParentFolderId)> deletions,
-            Action<UploadPlanItem> setDeferredManifest,
+            Action<string?, List<string>> setRootManifestMeta,
             CancellationToken ct)
         {
             if (!Directory.Exists(localDir)) return;
@@ -1075,7 +1224,20 @@ namespace RevitDriveConnector.Core.Services.Drive
                     g => g.OrderByDescending(x => x.ModifiedTime ?? DateTimeOffset.MinValue).ToList(),
                     StringComparer.OrdinalIgnoreCase);
 
+            if (!isInsideCentral && groupedByName.TryGetValue("manifest.json", out var mfMatches))
+            {
+                var mfNonFolders = mfMatches.Where(x => x.MimeType != "application/vnd.google-apps.folder").ToList();
+                if (mfNonFolders.Count > 0)
+                {
+                    setRootManifestMeta(mfNonFolders[0].Id, mfNonFolders.Skip(1).Select(x => x.Id).ToList());
+                }
+            }
+
             var localNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!isInsideCentral)
+            {
+                localNames.Add("manifest.json");
+            }
 
             foreach (var subDir in Directory.GetDirectories(localDir))
             {
@@ -1102,18 +1264,17 @@ namespace RevitDriveConnector.Core.Services.Drive
                 }
 
                 bool childInCentral = isInsideCentral || string.Equals(subName, "Central", StringComparison.OrdinalIgnoreCase);
-                await CollectUploadPlanAsync(subDir, subFolderId, childInCentral, deleteMissingOverride, precomputedHashes, uploads, deletions, setDeferredManifest, ct);
+                await CollectUploadPlanAsync(subDir, subFolderId, childInCentral, deleteMissingOverride, precomputedHashes, uploads, deletions, setRootManifestMeta, ct);
             }
 
             foreach (var localFile in Directory.GetFiles(localDir))
             {
                 string fileName = Path.GetFileName(localFile);
                 if (IsTransientTempFile(fileName) || IsLocalOnlyMetaFile(fileName)) continue;
+                if (!isInsideCentral && string.Equals(fileName, "manifest.json", StringComparison.OrdinalIgnoreCase)) continue;
                 localNames.Add(fileName);
 
                 var fi = new FileInfo(localFile);
-                bool isDeferredManifest = !isInsideCentral && string.Equals(fileName, "manifest.json", StringComparison.OrdinalIgnoreCase);
-
                 string? existingId = null;
                 var dupIds = new List<string>();
                 bool alreadyIdentical = false;
@@ -1124,7 +1285,7 @@ namespace RevitDriveConnector.Core.Services.Drive
                     existingId = latest.Id;
                     dupIds.AddRange(matches.Skip(1).Where(d => d.MimeType != "application/vnd.google-apps.folder").Select(d => d.Id));
 
-                    if (!isDeferredManifest && (latest.Size ?? -1) == fi.Length && !string.IsNullOrEmpty(latest.Md5Checksum))
+                    if ((latest.Size ?? -1) == fi.Length && !string.IsNullOrEmpty(latest.Md5Checksum))
                     {
                         string localMd5 = precomputedHashes.TryGetValue(localFile, out var pre)
                             ? pre.Md5
@@ -1143,7 +1304,7 @@ namespace RevitDriveConnector.Core.Services.Drive
                     continue;
                 }
 
-                var planItem = new UploadPlanItem
+                uploads.Add(new UploadPlanItem
                 {
                     LocalFilePath = localFile,
                     FileName = fileName,
@@ -1151,16 +1312,7 @@ namespace RevitDriveConnector.Core.Services.Drive
                     ExistingFileId = existingId,
                     FileSize = fi.Length,
                     DuplicateIdsToRemove = dupIds
-                };
-
-                if (isDeferredManifest)
-                {
-                    setDeferredManifest(planItem);
-                }
-                else
-                {
-                    uploads.Add(planItem);
-                }
+                });
             }
 
             if (deleteMissingFiles)
@@ -1346,6 +1498,24 @@ namespace RevitDriveConnector.Core.Services.Drive
 
                     string localHashAfter = await ComputeCentralStateHashAsync(localCentralDir, projectName, ct);
                     bool hashMatches = await CheckCentralHashMatchesAsync(localCentralDir, projectName, cloudManifest.CentralFileSha256, localHashAfter, ct);
+
+                    if (!hashMatches && Directory.Exists(localCentralDir))
+                    {
+                        foreach (var f in Directory.GetFiles(localCentralDir, "*", SearchOption.AllDirectories))
+                        {
+                            FileHashCache.InvalidateFile(f);
+                        }
+                        localHashAfter = await ComputeCentralStateHashAsync(localCentralDir, projectName, ct);
+                        hashMatches = await CheckCentralHashMatchesAsync(localCentralDir, projectName, cloudManifest.CentralFileSha256, localHashAfter, ct);
+                        if (hashMatches)
+                        {
+                            FileHashCache.SaveProjectCache(localProjectDir, Directory.GetFiles(localCentralDir, "*", SearchOption.AllDirectories));
+                        }
+                        else
+                        {
+                            AppLogger.Warn("CloudProjectSyncService", $"Hash centrale non corrispondente dopo allineamento v{cloudManifest.Version} su '{projectName}': atteso={cloudManifest.CentralFileSha256}, calcolato={localHashAfter}.");
+                        }
+                    }
 
                     return new SyncIntegrityResult
                     {
@@ -1571,6 +1741,14 @@ namespace RevitDriveConnector.Core.Services.Drive
                 return true;
             }
 
+            // v1.4.0 compatibility (state hash without central .rvt MD5)
+            string legacyStateHash = await ComputeCentralStateHashAsync(localCentralDir, projectName, ct, includeRvtMd5: false);
+            if (!string.IsNullOrEmpty(legacyStateHash) &&
+                string.Equals(legacyStateHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
             // Legacy manifest compatibility (raw .rvt SHA-256)
             string? rvtFile = FindCentralRvtFile(localCentralDir, projectName);
             if (!string.IsNullOrEmpty(rvtFile) && File.Exists(rvtFile))
@@ -1588,7 +1766,8 @@ namespace RevitDriveConnector.Core.Services.Drive
         private static string ComputeCentralStateHashFromPrecomputed(
             string centralDir,
             string centralRvtFile,
-            Dictionary<string, (string Md5, string Sha256, FileInfo Info)> hashMap)
+            Dictionary<string, (string Md5, string Sha256, FileInfo Info)> hashMap,
+            bool includeRvtMd5 = true)
         {
             string expectedBackupDir = Path.Combine(
                 centralDir,
@@ -1617,9 +1796,15 @@ namespace RevitDriveConnector.Core.Services.Drive
 
                 if (versionedFiles.Count > 0)
                 {
-                    var rvtInfo = hashMap.TryGetValue(centralRvtFile, out var rvtEntry) ? rvtEntry.Info : new FileInfo(centralRvtFile);
+                    bool hasRvtEntry = hashMap.TryGetValue(centralRvtFile, out var rvtEntry);
+                    var rvtInfo = hasRvtEntry ? rvtEntry.Info : new FileInfo(centralRvtFile);
                     var sb = new StringBuilder();
-                    sb.Append("RVT:").Append(rvtInfo.Length).Append(';');
+                    sb.Append("RVT:").Append(rvtInfo.Length);
+                    if (includeRvtMd5 && hasRvtEntry && !string.IsNullOrEmpty(rvtEntry.Md5))
+                    {
+                        sb.Append(':').Append(rvtEntry.Md5);
+                    }
+                    sb.Append(';');
 
                     foreach (var kvp in versionedFiles)
                     {
@@ -1636,7 +1821,11 @@ namespace RevitDriveConnector.Core.Services.Drive
             return hashMap.TryGetValue(centralRvtFile, out var entry) ? entry.Sha256 : string.Empty;
         }
 
-        internal static async Task<string> ComputeCentralStateHashAsync(string centralDir, string? projectName, CancellationToken ct)
+        internal static async Task<string> ComputeCentralStateHashAsync(
+            string centralDir,
+            string? projectName,
+            CancellationToken ct,
+            bool includeRvtMd5 = true)
         {
             string? centralRvtFile = FindCentralRvtFile(centralDir, projectName);
             if (string.IsNullOrEmpty(centralRvtFile) || !File.Exists(centralRvtFile))
@@ -1679,7 +1868,13 @@ namespace RevitDriveConnector.Core.Services.Drive
                     {
                         var rvtInfo = new FileInfo(centralRvtFile);
                         var sb = new StringBuilder();
-                        sb.Append("RVT:").Append(rvtInfo.Length).Append(';');
+                        sb.Append("RVT:").Append(rvtInfo.Length);
+                        if (includeRvtMd5)
+                        {
+                            string rvtMd5 = await FileHashCache.GetOrComputeMd5Async(centralRvtFile, ct);
+                            sb.Append(':').Append(rvtMd5);
+                        }
+                        sb.Append(';');
 
                         foreach (var f in versionedFiles)
                         {
@@ -1825,6 +2020,91 @@ namespace RevitDriveConnector.Core.Services.Drive
             return result;
         }
 
+        public async Task<StageRollbackResponse> StageRollbackRevisionAsync(
+            string projectName,
+            string revisionId,
+            string user,
+            string machine,
+            CancellationToken ct = default,
+            Action<TransferProgressInfo>? progressCallback = null)
+        {
+            await _auth.EnsureConnectedAsync(allowInteractiveLogin: false, ct);
+            string? projectFolderId = await _folders.GetProjectFolderIdAsync(projectName, createIfMissing: false, ct);
+            if (string.IsNullOrEmpty(projectFolderId))
+            {
+                throw new DirectoryNotFoundException($"Cartella del progetto '{projectName}' non trovata su Google Drive.");
+            }
+
+            var lockResp = await _locks.AcquireProjectLockAsync(new LockRequest
+            {
+                ProjectId = projectName,
+                User = user,
+                Machine = machine,
+                TimeoutSeconds = 300
+            }, ct);
+
+            if (lockResp == null || lockResp.Status != SyncLockStatus.LockAcquired || string.IsNullOrEmpty(lockResp.LockToken))
+            {
+                throw new InvalidOperationException($"Impossibile acquisire il lock per il rollback: {lockResp?.Message ?? "progetto occupato"}.");
+            }
+
+            try
+            {
+                string? centralFolderId = await _folders.GetSubfolderIdAsync(projectFolderId, "Central", createIfMissing: false, ct);
+                if (string.IsNullOrEmpty(centralFolderId))
+                {
+                    throw new DirectoryNotFoundException("Cartella Central non trovata nel progetto su Google Drive.");
+                }
+
+                var rvtFiles = await _api.ListFilesAsync(
+                    $"'{centralFolderId}' in parents and name contains '.rvt' and mimeType != 'application/vnd.google-apps.folder' and trashed = false",
+                    "id,name,size,modifiedTime",
+                    50,
+                    ct);
+
+                var mainRvt = rvtFiles.FirstOrDefault(f => f.Name.EndsWith("_Central.rvt", StringComparison.OrdinalIgnoreCase))
+                              ?? rvtFiles.FirstOrDefault();
+
+                if (mainRvt == null)
+                {
+                    throw new FileNotFoundException("Modello centrale .rvt non trovato nella cartella Central su Google Drive.");
+                }
+
+                var (currentManifest, _) = await TryGetCloudManifestFromFolderAsync(projectFolderId, ct);
+                long cloudVersion = currentManifest?.Version ?? 1;
+
+                string localProjectDir = Path.Combine(_configProvider().LocalCachePath, projectName);
+                string stagingDir = Path.Combine(localProjectDir, ".snapshots", "rollback_staging");
+                Directory.CreateDirectory(stagingDir);
+                string stagingRvt = Path.Combine(stagingDir, mainRvt.Name);
+
+                var progress = new TransferProgressTracker("Scaricamento revisione storica", progressCallback);
+                progress.SetTotals(1, mainRvt.Size ?? 100 * 1024 * 1024);
+                progress.SetCurrentFile(mainRvt.Name);
+
+                using (var fs = new FileStream(stagingRvt, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    await _api.DownloadRevisionAsync(mainRvt.Id, revisionId, fs, ct, progress.AddBytes);
+                }
+                progress.MarkFileCompleted();
+
+                return new StageRollbackResponse
+                {
+                    Success = true,
+                    LockToken = lockResp.LockToken,
+                    StagingRvtPath = stagingRvt,
+                    CentralPath = Path.Combine(localProjectDir, "Central", mainRvt.Name),
+                    CurrentCloudVersion = cloudVersion,
+                    Message = "Revisione storica pronta per la ricostruzione pulita del centrale."
+                };
+            }
+            catch
+            {
+                await _locks.ReleaseProjectLockAsync(projectName, lockResp.LockToken, user, CancellationToken.None);
+                throw;
+            }
+        }
+
         public async Task<RollbackResponse> RollbackProjectAsync(
             string projectName,
             string revisionId,
@@ -1892,63 +2172,35 @@ namespace RevitDriveConnector.Core.Services.Drive
                 }
                 progress.MarkFileCompleted();
 
-                // 3. Update central .rvt content with the historical content
-                var uploadProgress = new TransferProgressTracker("Ripristino revisione su Google Drive", progressCallback);
-                uploadProgress.SetTotals(1, new FileInfo(tempRvt).Length);
-                uploadProgress.SetCurrentFile(mainRvt.Name);
+                // 4. Update local Central cache (clean old backup folder so state hash is consistent) and upload full new epoch
+                string localProjectDir = Path.Combine(_configProvider().LocalCachePath, projectName);
+                string localCentralDir = Path.Combine(localProjectDir, "Central");
+                Directory.CreateDirectory(localCentralDir);
+                string localCentralRvt = Path.Combine(localCentralDir, mainRvt.Name);
+                File.Copy(tempRvt, localCentralRvt, true);
 
-                using (var uploadStream = new FileStream(tempRvt, FileMode.Open, FileAccess.Read, FileShare.Read))
+                string backupDir = Path.Combine(localCentralDir, Path.GetFileNameWithoutExtension(mainRvt.Name) + "_backup");
+                if (Directory.Exists(backupDir))
                 {
-                    await _api.UpdateFileContentAsync(mainRvt.Id, uploadStream, ct, uploadProgress.AddBytes);
+                    try { Directory.Delete(backupDir, true); } catch { }
                 }
-                uploadProgress.MarkFileCompleted();
 
-                // 4. Update manifest.json incrementing version
                 var (currentManifest, _) = await TryGetCloudManifestFromFolderAsync(projectFolderId, ct);
                 long oldVer = currentManifest?.Version ?? 1;
+
+                await UploadProjectChangesAsync(
+                    projectName,
+                    localCentralRvt,
+                    $"{user} (Rollback rev {revisionId})",
+                    expectedBaseVersion: oldVer,
+                    expectedBaseHash: null,
+                    isInitialCreate: false,
+                    ct: ct,
+                    progressCallback: progressCallback,
+                    activeLockToken: lockResp.LockToken,
+                    isNewCentralEpoch: true);
+
                 long newVer = oldVer + 1;
-
-                var updatedManifest = currentManifest ?? new ProjectManifest
-                {
-                    ProjectId = projectName,
-                    ProjectName = projectName,
-                    CentralRvtName = mainRvt.Name
-                };
-                updatedManifest.Version = newVer;
-                updatedManifest.CentralRvtName = mainRvt.Name;
-                updatedManifest.LastSyncUtc = DateTime.UtcNow;
-                updatedManifest.LastSyncUser = $"{user} (Rollback rev {revisionId})";
-
-                var mFiles = await _api.ListFilesAsync(
-                    $"'{projectFolderId}' in parents and name = 'manifest.json' and trashed = false",
-                    "id,name",
-                    5,
-                    ct);
-                var mfItem = mFiles.FirstOrDefault();
-
-                byte[] mfBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(updatedManifest, new JsonSerializerOptions { WriteIndented = true }));
-                using (var mfMs = new MemoryStream(mfBytes))
-                {
-                    if (mfItem != null)
-                    {
-                        await _api.UpdateFileContentAsync(mfItem.Id, mfMs, ct);
-                    }
-                    else
-                    {
-                        await _api.CreateAndUploadFileAsync("manifest.json", projectFolderId, mfMs, ct);
-                    }
-                }
-
-                // Also update local Central cache and manifest
-                string localProjectDir = Path.Combine(AppConfig.Load().LocalCachePath, projectName);
-                string localCentralRvt = Path.Combine(localProjectDir, "Central", mainRvt.Name);
-                if (File.Exists(localCentralRvt))
-                {
-                    File.Copy(tempRvt, localCentralRvt, true);
-                }
-                string localMf = Path.Combine(localProjectDir, "manifest.json");
-                await File.WriteAllBytesAsync(localMf, mfBytes, ct);
-
                 try { File.Delete(tempRvt); } catch { }
 
                 AppLogger.Info("CloudProjectSyncService", $"Rollback completato su '{projectName}': ripristinata revisione {revisionId} come nuova versione {newVer}.");

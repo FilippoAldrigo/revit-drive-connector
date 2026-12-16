@@ -381,6 +381,9 @@ namespace RevitDriveConnector.Core.Models
         [JsonPropertyName("isAuthValid")]
         public bool IsAuthValid { get; set; }
 
+        [JsonPropertyName("isNetworkError")]
+        public bool IsNetworkError { get; set; }
+
         [JsonPropertyName("authEmail")]
         public string AuthEmail { get; set; } = string.Empty;
 
@@ -464,6 +467,27 @@ namespace RevitDriveConnector.Core.Models
 
         [JsonPropertyName("newVersion")]
         public long NewVersion { get; set; }
+
+        [JsonPropertyName("message")]
+        public string Message { get; set; } = string.Empty;
+    }
+
+    public class StageRollbackResponse
+    {
+        [JsonPropertyName("success")]
+        public bool Success { get; set; }
+
+        [JsonPropertyName("lockToken")]
+        public string LockToken { get; set; } = string.Empty;
+
+        [JsonPropertyName("stagingRvtPath")]
+        public string StagingRvtPath { get; set; } = string.Empty;
+
+        [JsonPropertyName("centralPath")]
+        public string CentralPath { get; set; } = string.Empty;
+
+        [JsonPropertyName("currentCloudVersion")]
+        public long CurrentCloudVersion { get; set; }
 
         [JsonPropertyName("message")]
         public string Message { get; set; } = string.Empty;

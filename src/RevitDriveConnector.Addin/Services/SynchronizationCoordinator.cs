@@ -1,5 +1,7 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -8,6 +10,7 @@ using Autodesk.Revit.DB.Events;
 using RevitDriveConnector.Addin.UI;
 using RevitDriveConnector.Core.IPC;
 using RevitDriveConnector.Core.Models;
+using RevitDriveConnector.Core.Services.Drive;
 using RevitDriveConnector.Core.Utils;
 
 namespace RevitDriveConnector.Addin.Services
@@ -15,19 +18,210 @@ namespace RevitDriveConnector.Addin.Services
     public static class SynchronizationCoordinator
     {
         private static readonly NamedPipeIpcClient IpcClient = new();
+        private static readonly ConcurrentDictionary<string, (int EpisodeVer, Guid EpisodeGuid, string? EpochId)> OpenSessionLineage = new(StringComparer.OrdinalIgnoreCase);
+
         public static string? CurrentLockToken { get; private set; }
         public static long? CurrentExpectedBaseVersion { get; private set; }
         public static string? CurrentExpectedBaseHash { get; private set; }
         public static string? ActiveProjectId { get; set; }
         public static bool SuppressNextAutoReload { get; set; } = false;
         public static bool SuppressNextReloadAlignment { get; set; } = false;
+        public static bool SuppressNextOpenIntercept { get; set; } = false;
+        public static bool AllowInternalCentralAccess { get; set; } = false;
+        public static bool CentralAlreadyAlignedForOpening { get; set; } = false;
         public static bool LastSyncCancelled { get; set; } = false;
         public static bool LastUploadFailed { get; set; } = false;
         public static string? LastUploadError { get; set; }
+        public static bool IsSynchronizingWithCentral { get; private set; } = false;
+        private static bool _pendingMarkerCreatedByCurrentSync = false;
         private static CancellationTokenSource? _heartbeatCts;
+
+        public static bool IsCentralCacheFilePath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !IsDriveManagedPath(path)) return false;
+            string normalized = path.Replace('/', '\\');
+            return normalized.IndexOf("\\Central\\", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool IsLocalCacheFilePath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !IsDriveManagedPath(path)) return false;
+            string normalized = path.Replace('/', '\\');
+            return normalized.IndexOf("\\Local\\", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
 
         public static void OnDocumentOpening(object? sender, DocumentOpeningEventArgs e)
         {
+            try
+            {
+                string path = e.PathName ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(path) || !IsDriveManagedPath(path)) return;
+
+                if (IsCentralCacheFilePath(path))
+                {
+                    if (AllowInternalCentralAccess) return;
+
+                    if (e.Cancellable)
+                    {
+                        try { e.Cancel(); } catch { }
+                    }
+                    System.Windows.MessageBox.Show(
+                        "Non aprire direttamente il file nella cartella 'Central'!\n\n" +
+                        "Per lavorare in sicurezza senza danneggiare il modello condiviso del team, usa sempre 'Apri da Google Drive' dal pannello Drive Connector.",
+                        "Drive Connector - Apertura Centrale Bloccata",
+                        System.Windows.MessageBoxButton.OK,
+                        System.Windows.MessageBoxImage.Warning);
+                    return;
+                }
+
+                if (!IsLocalCacheFilePath(path)) return;
+
+                if (SuppressNextOpenIntercept)
+                {
+                    SuppressNextOpenIntercept = false;
+                    return;
+                }
+
+                // Opening from Revit Recent Files or Explorer: align Central from Drive & verify episode compatibility BEFORE Revit opens it!
+                string? localDir = Path.GetDirectoryName(path);
+                string? projectDir = localDir != null ? Path.GetDirectoryName(localDir) : null;
+                if (string.IsNullOrWhiteSpace(projectDir)) return;
+
+                string projectId = Path.GetFileName(projectDir);
+                string centralDir = Path.Combine(projectDir, "Central");
+                string user = Environment.UserName;
+                try
+                {
+                    var localInfoQuick = BasicFileInfo.Extract(path);
+                    if (!string.IsNullOrWhiteSpace(localInfoQuick.Username))
+                        user = localInfoQuick.Username;
+                }
+                catch { }
+
+                var gatekeeper = new SyncGatekeeperDialog(projectId, user);
+                bool? gateOk = gatekeeper.ShowDialog();
+
+                if (gatekeeper.HasPendingLocalUpload)
+                {
+                    string? pendingCentral = Directory.Exists(centralDir)
+                        ? Directory.GetFiles(centralDir, "*_Central.rvt").FirstOrDefault() ?? Directory.GetFiles(centralDir, "*.rvt").FirstOrDefault()
+                        : null;
+                    bool recovered = HandlePendingLocalUploadRecovery(
+                        projectId,
+                        pendingCentral ?? string.Empty,
+                        user,
+                        gatekeeper.PendingUploadCanRetryDirectly,
+                        gatekeeper.ErrorMessage);
+                    if (!recovered)
+                    {
+                        if (e.Cancellable) try { e.Cancel(); } catch { }
+                        return;
+                    }
+
+                    // Re-align after pending upload recovery/reset
+                    gatekeeper = new SyncGatekeeperDialog(projectId, user);
+                    gateOk = gatekeeper.ShowDialog();
+                }
+
+                if (gateOk != true || !gatekeeper.IsAlignedAndReady)
+                {
+                    if (gatekeeper.UserCancelled)
+                    {
+                        if (e.Cancellable) try { e.Cancel(); } catch { }
+                        return;
+                    }
+                    // Offline or transient failure: let Revit open cached local without auto-reload crash
+                    AppLogger.Warn("SynchronizationCoordinator", $"Allineamento pre-apertura non riuscito per '{projectId}': {gatekeeper.ErrorMessage}");
+                    return;
+                }
+
+                string? centralPath = Directory.Exists(centralDir)
+                    ? (Directory.GetFiles(centralDir, $"{projectId}_Central.rvt").FirstOrDefault()
+                       ?? Directory.GetFiles(centralDir, "*_Central.rvt").FirstOrDefault()
+                       ?? Directory.GetFiles(centralDir, "*.rvt").FirstOrDefault())
+                    : null;
+
+                if (string.IsNullOrEmpty(centralPath) || !File.Exists(centralPath)) return;
+
+                var compat = WorksharingCompatibilityService.InspectLocalCompatibility(path, centralPath, projectDir);
+                if (compat.IsCompatible)
+                {
+                    CentralAlreadyAlignedForOpening = true;
+                    return;
+                }
+
+                AppLogger.Warn("SynchronizationCoordinator", $"Apertura intercettata su copia locale incompatibile '{path}': {compat.Reason}");
+                if (e.Cancellable)
+                {
+                    try { e.Cancel(); } catch { }
+                }
+                App.QueueAutoHealLocalOpen(centralPath, projectDir, projectId, compat.Reason);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("SynchronizationCoordinator", "OnDocumentOpening warning", ex);
+            }
+        }
+
+        public static void OnDocumentSaving(object? sender, DocumentSavingEventArgs e)
+        {
+            try
+            {
+                var doc = e.Document;
+                if (doc == null || AllowInternalCentralAccess) return;
+
+                if (IsCentralCacheFilePath(doc.PathName))
+                {
+                    if (e.Cancellable)
+                    {
+                        try { e.Cancel(); } catch { }
+                    }
+                    System.Windows.MessageBox.Show(
+                        "Salvataggio diretto sul file centrale bloccato per prevenire corruzioni.\n\nUsa 'Sincronizza Drive' per salvare le modifiche verso il modello centrale.",
+                        "Drive Connector - Protezione Centrale",
+                        System.Windows.MessageBoxButton.OK,
+                        System.Windows.MessageBoxImage.Warning);
+                }
+            }
+            catch { }
+        }
+
+        public static void RefreshOpenDocumentLineage(Document doc, string? syncedCentralPath = null)
+        {
+            try
+            {
+                if (doc == null || !doc.IsWorkshared || doc.IsDetached || string.IsNullOrWhiteSpace(doc.PathName)) return;
+                if (!File.Exists(doc.PathName)) return;
+
+                string centralPath = !string.IsNullOrWhiteSpace(syncedCentralPath) ? syncedCentralPath : GetCentralModelPath(doc);
+                if (!IsDriveManagedPath(centralPath) && !IsDriveManagedPath(doc.PathName)) return;
+
+                string projectId = ExtractProjectName(centralPath);
+                string projectDir = Path.Combine(AppConfig.Load().LocalCachePath, projectId);
+
+                var localInfo = BasicFileInfo.Extract(doc.PathName);
+                int epVer = localInfo.LatestCentralVersion;
+                Guid epGuid = localInfo.LatestCentralEpisodeGUID;
+
+                if (!string.IsNullOrWhiteSpace(syncedCentralPath) && File.Exists(syncedCentralPath))
+                {
+                    var centralInfo = BasicFileInfo.Extract(syncedCentralPath);
+                    if (centralInfo.LatestCentralVersion >= epVer && centralInfo.LatestCentralEpisodeGUID != Guid.Empty)
+                    {
+                        epVer = centralInfo.LatestCentralVersion;
+                        epGuid = centralInfo.LatestCentralEpisodeGUID;
+                    }
+                }
+
+                var sidecar = WorksharingCompatibilityService.ReadLocalLineageSidecar(doc.PathName);
+                var manifest = WorksharingCompatibilityService.ReadLocalManifest(projectDir);
+
+                OpenSessionLineage[doc.PathName] = (
+                    epVer,
+                    epGuid,
+                    sidecar?.CentralEpochId ?? manifest?.CentralEpochId);
+            }
+            catch { }
         }
 
         public static void OnDocumentOpened(object? sender, DocumentOpenedEventArgs e)
@@ -44,6 +238,7 @@ namespace RevitDriveConnector.Addin.Services
                 if (IsDriveManagedPath(centralPath))
                 {
                     ActiveProjectId = projectId;
+                    RefreshOpenDocumentLineage(doc);
                 }
 
                 string title = doc.Title;
@@ -77,6 +272,11 @@ namespace RevitDriveConnector.Addin.Services
             {
                 var doc = e.Document;
                 if (doc == null) return;
+
+                if (!string.IsNullOrWhiteSpace(doc.PathName))
+                {
+                    OpenSessionLineage.TryRemove(doc.PathName, out _);
+                }
 
                 LiveElementLockService.OnDocumentClosing(doc);
 
@@ -113,6 +313,14 @@ namespace RevitDriveConnector.Addin.Services
 
             string centralPath = GetCentralModelPath(doc);
             if (!IsDriveManagedPath(centralPath)) return;
+
+            if (IsSynchronizingWithCentral)
+            {
+                // Central has already been locked and aligned by OnDocumentSynchronizingWithCentral.
+                // Never re-enter SyncGatekeeperDialog or pending_upload recovery mid-sync.
+                LiveElementLockService.IsSyncOrReloadActive = true;
+                return;
+            }
 
             if (SuppressNextReloadAlignment)
             {
@@ -181,7 +389,7 @@ namespace RevitDriveConnector.Addin.Services
                 {
                     try
                     {
-                        await Task.Delay(25000, ct);
+                        await Task.Delay(20000, ct);
                         if (ct.IsCancellationRequested) break;
 
                         await IpcClient.SendRequestAsync(new IpcRequest
@@ -193,7 +401,7 @@ namespace RevitDriveConnector.Addin.Services
                                 LockToken = lockToken,
                                 User = user
                             })
-                        }, timeoutMs: 10000, ct: ct);
+                        }, timeoutMs: 25000, ct: ct);
                     }
                     catch (OperationCanceledException)
                     {
@@ -232,6 +440,8 @@ namespace RevitDriveConnector.Addin.Services
             LastSyncCancelled = false;
             LastUploadFailed = false;
             LastUploadError = null;
+            IsSynchronizingWithCentral = false;
+            _pendingMarkerCreatedByCurrentSync = false;
             CurrentExpectedBaseVersion = null;
             CurrentExpectedBaseHash = null;
 
@@ -311,7 +521,7 @@ namespace RevitDriveConnector.Addin.Services
                     ProjectId = projectId,
                     User = user,
                     Machine = Environment.MachineName,
-                    TimeoutSeconds = Math.Max(120, cfg.SyncTimeoutSeconds)
+                    TimeoutSeconds = Math.Max(180, cfg.SyncTimeoutSeconds)
                 };
 
                 var respTask = Task.Run(() => IpcClient.SendRequestAsync(new IpcRequest
@@ -387,6 +597,34 @@ namespace RevitDriveConnector.Addin.Services
                 CurrentExpectedBaseVersion = gatekeeper.CloudVersion;
                 CurrentExpectedBaseHash = gatekeeper.ExpectedHash;
 
+                // 2.5 Compatibility guard: verify open local session shares unbroken ancestry with aligned Central (blocks post-rollback / forked syncs)
+                if (!VerifyOpenSessionCompatible(doc, centralPath, localProjectDir, out string compatReason))
+                {
+                    StopLockHeartbeat();
+                    string tokenToRelease = CurrentLockToken ?? "";
+                    CurrentLockToken = null;
+                    CurrentExpectedBaseVersion = null;
+                    CurrentExpectedBaseHash = null;
+                    LastSyncCancelled = true;
+
+                    if (e.Cancellable) try { e.Cancel(); } catch { }
+                    ReleaseLockSync(projectId, tokenToRelease, user);
+
+                    string? rescuedCopy = WorksharingCompatibilityService.RescueOpenDocumentToDesktop(doc, projectId, user);
+                    string rescueNote = !string.IsNullOrEmpty(rescuedCopy)
+                        ? $"\n\nUna copia di sicurezza del tuo lavoro locale è stata salvata automaticamente sul Desktop:\n{rescuedCopy}"
+                        : "\n\nUsa 'File → Salva con nome' in Revit se vuoi conservare una copia separata delle modifiche.";
+
+                    System.Windows.MessageBox.Show(
+                        $"Sincronizzazione annullata preventivamente per evitare l'errore 'Modello centrale incompatibile':\n\n{compatReason}" +
+                        rescueNote +
+                        "\n\nChiudi questo modello locale e riapri il progetto da 'Apri da Google Drive' spuntando 'Crea nuovo locale'.",
+                        "Drive Connector - Modello Locale Non Allineato",
+                        System.Windows.MessageBoxButton.OK,
+                        System.Windows.MessageBoxImage.Warning);
+                    return;
+                }
+
                 // 3. Anti-corruption safeguard: snapshot & mark pending upload BEFORE Revit mutates local Central!
                 CentralSnapshotHelper.CreatePreSyncSnapshot(localProjectDir);
                 CentralSnapshotHelper.MarkPendingUpload(localProjectDir, new PendingUploadMarker
@@ -399,11 +637,19 @@ namespace RevitDriveConnector.Addin.Services
                     CreatedAtUtc = DateTime.UtcNow
                 });
 
+                _pendingMarkerCreatedByCurrentSync = true;
+                IsSynchronizingWithCentral = true;
                 LiveElementLockService.IsSyncOrReloadActive = true;
             }
             catch (Exception ex)
             {
                 AppLogger.Error("SynchronizationCoordinator", $"Errore critico pre-sync su '{projectId}'", ex);
+                IsSynchronizingWithCentral = false;
+                if (_pendingMarkerCreatedByCurrentSync)
+                {
+                    CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
+                    _pendingMarkerCreatedByCurrentSync = false;
+                }
                 LiveElementLockService.IsSyncOrReloadActive = false;
                 StopLockHeartbeat();
                 string tokenToRelease = CurrentLockToken ?? "";
@@ -426,6 +672,40 @@ namespace RevitDriveConnector.Addin.Services
             }
         }
 
+        private static bool VerifyOpenSessionCompatible(Document doc, string centralPath, string localProjectDir, out string reason)
+        {
+            reason = string.Empty;
+            try
+            {
+                if (doc == null || doc.IsDetached || string.IsNullOrWhiteSpace(doc.PathName) || !File.Exists(doc.PathName))
+                {
+                    return true;
+                }
+
+                if (OpenSessionLineage.TryGetValue(doc.PathName, out var session))
+                {
+                    var compat = WorksharingCompatibilityService.InspectLocalCompatibility(
+                        doc.PathName,
+                        centralPath,
+                        localProjectDir,
+                        overrideLocalEpVer: session.EpisodeVer > 0 ? session.EpisodeVer : null,
+                        overrideLocalEpGuid: session.EpisodeGuid != Guid.Empty ? session.EpisodeGuid : null,
+                        overrideLocalEpochId: session.EpochId);
+                    reason = compat.Reason;
+                    return compat.IsCompatible;
+                }
+
+                var directCompat = WorksharingCompatibilityService.InspectLocalCompatibility(doc.PathName, centralPath, localProjectDir);
+                reason = directCompat.Reason;
+                return directCompat.IsCompatible;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("SynchronizationCoordinator", "VerifyOpenSessionCompatible warning", ex);
+                return true;
+            }
+        }
+
         public static void OnDocumentSynchronizedWithCentral(object? sender, DocumentSynchronizedWithCentralEventArgs e)
         {
             // CRITICAL FIX: DO NOT stop the lock heartbeat before the cloud upload completes!
@@ -433,6 +713,8 @@ namespace RevitDriveConnector.Addin.Services
             string token = CurrentLockToken ?? string.Empty;
             long? expectedBaseVersion = CurrentExpectedBaseVersion;
             string? expectedBaseHash = CurrentExpectedBaseHash;
+            bool createdPendingMarkerThisSync = _pendingMarkerCreatedByCurrentSync;
+            _pendingMarkerCreatedByCurrentSync = false;
             CurrentLockToken = null;
             CurrentExpectedBaseVersion = null;
             CurrentExpectedBaseHash = null;
@@ -452,7 +734,10 @@ namespace RevitDriveConnector.Addin.Services
                 if (LastSyncCancelled)
                 {
                     LastSyncCancelled = false;
-                    CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
+                    if (createdPendingMarkerThisSync)
+                    {
+                        CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
+                    }
                     if (!string.IsNullOrEmpty(token)) ReleaseLockSync(projectId, token, user);
                     return;
                 }
@@ -462,7 +747,10 @@ namespace RevitDriveConnector.Addin.Services
                     LastSyncCancelled = e.Status == RevitAPIEventStatus.Cancelled;
                     LastUploadFailed = e.Status == RevitAPIEventStatus.Failed;
                     LastUploadError = $"Sincronizzazione Revit non completata ({e.Status}).";
-                    CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
+                    if (createdPendingMarkerThisSync)
+                    {
+                        CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
+                    }
                     if (!string.IsNullOrEmpty(token)) ReleaseLockSync(projectId, token, user);
                     return;
                 }
@@ -479,11 +767,14 @@ namespace RevitDriveConnector.Addin.Services
 
                 if (uploaded)
                 {
+                    WorksharingCompatibilityService.WriteLocalLineageSidecar(doc.PathName, centralPath, localProjectDir);
+                    RefreshOpenDocumentLineage(doc, centralPath);
                     LiveElementLockService.OnDocumentSynchronized(doc);
                 }
             }
             finally
             {
+                IsSynchronizingWithCentral = false;
                 StopLockHeartbeat();
                 LiveElementLockService.IsSyncOrReloadActive = false;
             }
@@ -491,8 +782,8 @@ namespace RevitDriveConnector.Addin.Services
 
         /// <summary>
         /// Uploads local Central changes using SyncProgressDialog (chunked resumable + progress bar).
-        /// If a transient failure occurs, offers immediate retry while keeping the local pending marker intact,
-        /// preventing the dreaded "Local file incompatible with central model" corruption.
+        /// Keeps the cloud lock alive across transient retries (ReleaseLockOnFailure=false) so teammates
+        /// cannot sneak in during a Wi-Fi blip, and releases the lock cleanly if aborted or conflicted.
         /// </summary>
         private static bool ExecuteUploadWithProgressAndRetry(
             string projectId,
@@ -505,143 +796,155 @@ namespace RevitDriveConnector.Addin.Services
         {
             string currentToken = activeLockToken;
 
-            while (true)
+            try
             {
-                try
+                while (true)
                 {
-                    // If retrying after a previous attempt released the lock, acquire a fresh lock first
-                    if (string.IsNullOrEmpty(currentToken))
+                    try
                     {
-                        var cfg = AppConfig.Load();
-                        var lockTask = Task.Run(() => IpcClient.SendRequestAsync(new IpcRequest
+                        if (string.IsNullOrEmpty(currentToken))
                         {
-                            Command = IpcCommand.AcquireSyncLock,
-                            PayloadJson = JsonSerializer.Serialize(new LockRequest
+                            var cfg = AppConfig.Load();
+                            var lockTask = Task.Run(() => IpcClient.SendRequestAsync(new IpcRequest
                             {
-                                ProjectId = projectId,
-                                User = user,
-                                Machine = Environment.MachineName,
-                                TimeoutSeconds = Math.Max(120, cfg.SyncTimeoutSeconds)
-                            })
-                        }, timeoutMs: 30000));
-                        lockTask.Wait();
-                        var lockResp = lockTask.Result.Success && !string.IsNullOrEmpty(lockTask.Result.DataJson)
-                            ? JsonSerializer.Deserialize<LockResponse>(lockTask.Result.DataJson)
-                            : null;
+                                Command = IpcCommand.AcquireSyncLock,
+                                PayloadJson = JsonSerializer.Serialize(new LockRequest
+                                {
+                                    ProjectId = projectId,
+                                    User = user,
+                                    Machine = Environment.MachineName,
+                                    TimeoutSeconds = Math.Max(180, cfg.SyncTimeoutSeconds)
+                                })
+                            }, timeoutMs: 30000));
+                            lockTask.Wait();
+                            var lockResp = lockTask.Result.Success && !string.IsNullOrEmpty(lockTask.Result.DataJson)
+                                ? JsonSerializer.Deserialize<LockResponse>(lockTask.Result.DataJson)
+                                : null;
 
-                        if (lockResp == null || lockResp.Status != SyncLockStatus.LockAcquired || string.IsNullOrEmpty(lockResp.LockToken))
+                            if (lockResp == null || lockResp.Status != SyncLockStatus.LockAcquired || string.IsNullOrEmpty(lockResp.LockToken))
+                            {
+                                LastUploadFailed = true;
+                                LastUploadError = lockResp?.Message ?? lockTask.Result.ErrorMessage ?? "Impossibile riacquisire il lock su Google Drive.";
+                                var askBusy = System.Windows.MessageBox.Show(
+                                    $"Impossibile riprendere l'upload su Google Drive:\n{LastUploadError}\n\nVuoi riprovare adesso? (Scegli 'No' per mantenere il salvataggio locale in attesa di ripresa successiva).",
+                                    "Ripresa Upload Drive",
+                                    System.Windows.MessageBoxButton.YesNo,
+                                    System.Windows.MessageBoxImage.Warning);
+                                if (askBusy == System.Windows.MessageBoxResult.Yes) continue;
+                                return false;
+                            }
+
+                            currentToken = lockResp.LockToken;
+                            StartLockHeartbeat(projectId, currentToken, user);
+                        }
+
+                        var uploadPayload = JsonSerializer.Serialize(new
                         {
-                            LastUploadFailed = true;
-                            LastUploadError = lockResp?.Message ?? lockTask.Result.ErrorMessage ?? "Impossibile riacquisire il lock su Google Drive.";
-                            var askBusy = System.Windows.MessageBox.Show(
-                                $"Impossibile riprendere l'upload su Google Drive:\n{LastUploadError}\n\nVuoi riprovare adesso? (Scegli 'No' per mantenere il salvataggio locale in attesa di ripresa successiva).",
-                                "Ripresa Upload Drive",
-                                System.Windows.MessageBoxButton.YesNo,
+                            ProjectId = projectId,
+                            CentralPath = centralPath,
+                            LockToken = currentToken,
+                            User = user,
+                            ExpectedBaseVersion = expectedBaseVersion,
+                            ExpectedBaseHash = expectedBaseHash,
+                            ReleaseLockOnFailure = false
+                        });
+
+                        var uploadDlg = new SyncProgressDialog(
+                            $"Google Drive Connector - Upload '{projectId}'",
+                            "Caricamento modifiche su Google Drive (chunked resumable)...",
+                            new IpcRequest
+                            {
+                                Command = IpcCommand.UploadProjectChanges,
+                                PayloadJson = uploadPayload
+                            },
+                            timeoutMs: 1800000); // 30 minutes max for 1 GB models on slow uplinks
+
+                        uploadDlg.ShowDialog();
+                        var uploadResp = uploadDlg.Response;
+
+                        if (uploadResp != null && uploadResp.Success)
+                        {
+                            // LocalServiceEngine released the lock on success
+                            currentToken = string.Empty;
+                            LastUploadFailed = false;
+                            LastUploadError = null;
+                            CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
+                            return true;
+                        }
+
+                        string err = uploadResp?.ErrorMessage ?? "Errore sconosciuto durante l'upload su Google Drive.";
+                        LastUploadFailed = true;
+                        LastUploadError = err;
+
+                        // If the lock itself expired or was stolen/broken, clear currentToken so retry reacquires a fresh lock
+                        if (err.Contains("lock", StringComparison.OrdinalIgnoreCase) &&
+                            (err.Contains("scaduto", StringComparison.OrdinalIgnoreCase) ||
+                             err.Contains("appartiene", StringComparison.OrdinalIgnoreCase) ||
+                             err.Contains("rimosso", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            currentToken = string.Empty;
+                        }
+
+                        // Update marker with last error so next sync knows NOT to overwrite Central!
+                        CentralSnapshotHelper.MarkPendingUpload(localProjectDir, new PendingUploadMarker
+                        {
+                            ProjectId = projectId,
+                            CentralPath = centralPath,
+                            User = user,
+                            ExpectedBaseVersion = expectedBaseVersion,
+                            ExpectedBaseHash = expectedBaseHash,
+                            CreatedAtUtc = DateTime.UtcNow,
+                            LastError = err
+                        });
+
+                        bool isConflict = err.Contains("CONFLITTO RILEVATO", StringComparison.OrdinalIgnoreCase);
+                        if (isConflict)
+                        {
+                            System.Windows.MessageBox.Show(
+                                $"La sincronizzazione locale in Revit è avvenuta, ma il caricamento su Google Drive è stato bloccato per conflitto:\n\n{err}\n\n" +
+                                "Le tue modifiche sono conservate nel modello locale. Salva una copia di backup del file se necessario prima di riallinearti all'ultima versione del team.",
+                                "Conflitto Upload Google Drive",
+                                System.Windows.MessageBoxButton.OK,
                                 System.Windows.MessageBoxImage.Warning);
-                            if (askBusy == System.Windows.MessageBoxResult.Yes) continue;
                             return false;
                         }
 
-                        currentToken = lockResp.LockToken;
-                        StartLockHeartbeat(projectId, currentToken, user);
-                    }
-
-                    var uploadPayload = JsonSerializer.Serialize(new
-                    {
-                        ProjectId = projectId,
-                        CentralPath = centralPath,
-                        LockToken = currentToken,
-                        User = user,
-                        ExpectedBaseVersion = expectedBaseVersion,
-                        ExpectedBaseHash = expectedBaseHash
-                    });
-
-                    var uploadDlg = new SyncProgressDialog(
-                        $"Google Drive Connector - Upload '{projectId}'",
-                        "Caricamento modifiche su Google Drive (chunked resumable)...",
-                        new IpcRequest
-                        {
-                            Command = IpcCommand.UploadProjectChanges,
-                            PayloadJson = uploadPayload
-                        },
-                        timeoutMs: 1800000); // 30 minutes max for 1 GB models on slow uplinks
-
-                    uploadDlg.ShowDialog();
-                    var uploadResp = uploadDlg.Response;
-
-                    // LocalServiceEngine releases the lock in its finally block after UploadProjectChanges
-                    currentToken = string.Empty;
-
-                    if (uploadResp != null && uploadResp.Success)
-                    {
-                        LastUploadFailed = false;
-                        LastUploadError = null;
-                        CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
-                        return true;
-                    }
-
-                    string err = uploadResp?.ErrorMessage ?? "Errore sconosciuto durante l'upload su Google Drive.";
-                    LastUploadFailed = true;
-                    LastUploadError = err;
-
-                    // Update marker with last error so next sync knows NOT to overwrite Central!
-                    CentralSnapshotHelper.MarkPendingUpload(localProjectDir, new PendingUploadMarker
-                    {
-                        ProjectId = projectId,
-                        CentralPath = centralPath,
-                        User = user,
-                        ExpectedBaseVersion = expectedBaseVersion,
-                        ExpectedBaseHash = expectedBaseHash,
-                        CreatedAtUtc = DateTime.UtcNow,
-                        LastError = err
-                    });
-
-                    bool isConflict = err.Contains("CONFLITTO RILEVATO", StringComparison.OrdinalIgnoreCase);
-                    if (isConflict)
-                    {
-                        System.Windows.MessageBox.Show(
-                            $"La sincronizzazione locale in Revit è avvenuta, ma il caricamento su Google Drive è stato bloccato per conflitto:\n\n{err}\n\n" +
-                            "Le tue modifiche sono conservate nel modello locale. Salva una copia di backup del file se necessario prima di riallinearti all'ultima versione del team.",
-                            "Conflitto Upload Google Drive",
-                            System.Windows.MessageBoxButton.OK,
+                        var retryChoice = System.Windows.MessageBox.Show(
+                            $"La sincronizzazione locale in Revit è riuscita, ma il caricamento su Google Drive è stato interrotto:\n\n{err}\n\n" +
+                            "IMPORTANTE: Il lock sul progetto resta riservato per te. Premi 'Sì' per RIPROVARE SUBITO l'upload su Google Drive.",
+                            "Upload Drive Interrotto - Riprova",
+                            System.Windows.MessageBoxButton.YesNo,
                             System.Windows.MessageBoxImage.Warning);
-                        return false;
+
+                        if (retryChoice != System.Windows.MessageBoxResult.Yes)
+                        {
+                            return false;
+                        }
                     }
-
-                    var retryChoice = System.Windows.MessageBox.Show(
-                        $"La sincronizzazione locale in Revit è riuscita, ma il caricamento su Google Drive è stato interrotto:\n\n{err}\n\n" +
-                        "IMPORTANTE: Per evitare che il tuo modello locale diventi incompatibile con il centrale, premi 'Sì' per RIPROVARE SUBITO l'upload su Google Drive.",
-                        "Upload Drive Interrotto - Riprova",
-                        System.Windows.MessageBoxButton.YesNo,
-                        System.Windows.MessageBoxImage.Warning);
-
-                    if (retryChoice != System.Windows.MessageBoxResult.Yes)
+                    catch (Exception ex)
                     {
-                        return false;
+                        AppLogger.Error("SynchronizationCoordinator", $"Eccezione durante upload '{projectId}'", ex);
+                        LastUploadFailed = true;
+                        LastUploadError = ex.Message;
+
+                        var retryChoice = System.Windows.MessageBox.Show(
+                            $"Errore durante il caricamento su Google Drive:\n{ex.Message}\n\nVuoi riprovare subito l'upload per completare la sincronizzazione in sicurezza?",
+                            "Avviso Upload Drive",
+                            System.Windows.MessageBoxButton.YesNo,
+                            System.Windows.MessageBoxImage.Warning);
+
+                        if (retryChoice != System.Windows.MessageBoxResult.Yes)
+                        {
+                            return false;
+                        }
                     }
                 }
-                catch (Exception ex)
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(currentToken))
                 {
-                    AppLogger.Error("SynchronizationCoordinator", $"Eccezione durante upload '{projectId}'", ex);
-                    LastUploadFailed = true;
-                    LastUploadError = ex.Message;
-
-                    if (!string.IsNullOrEmpty(currentToken))
-                    {
-                        ReleaseLockSync(projectId, currentToken, user);
-                        currentToken = string.Empty;
-                    }
-
-                    var retryChoice = System.Windows.MessageBox.Show(
-                        $"Errore durante il caricamento su Google Drive:\n{ex.Message}\n\nVuoi riprovare subito l'upload per completare la sincronizzazione in sicurezza?",
-                        "Avviso Upload Drive",
-                        System.Windows.MessageBoxButton.YesNo,
-                        System.Windows.MessageBoxImage.Warning);
-
-                    if (retryChoice != System.Windows.MessageBoxResult.Yes)
-                    {
-                        return false;
-                    }
+                    ReleaseLockSync(projectId, currentToken, user);
                 }
             }
         }
@@ -657,7 +960,46 @@ namespace RevitDriveConnector.Addin.Services
             var pending = CentralSnapshotHelper.ReadPendingUpload(localProjectDir);
             if (pending == null) return true;
 
-            bool canRetry = canRetryDirectlyHint ?? true;
+            bool canRetry;
+            if (canRetryDirectlyHint.HasValue)
+            {
+                canRetry = canRetryDirectlyHint.Value;
+            }
+            else
+            {
+                canRetry = !(pending.LastError?.Contains("CONFLITTO RILEVATO", StringComparison.OrdinalIgnoreCase) ?? false);
+                try
+                {
+                    var verifyTask = Task.Run(() => IpcClient.SendRequestAsync(new IpcRequest
+                    {
+                        Command = IpcCommand.VerifySyncIntegrity,
+                        PayloadJson = JsonSerializer.Serialize(new
+                        {
+                            ProjectId = projectId,
+                            User = user
+                        })
+                    }, timeoutMs: 20000));
+                    verifyTask.Wait();
+                    var verifyResp = verifyTask.Result;
+                    if (verifyResp.Success && !string.IsNullOrEmpty(verifyResp.DataJson))
+                    {
+                        var integrity = JsonSerializer.Deserialize<SyncIntegrityResult>(verifyResp.DataJson);
+                        if (integrity != null && integrity.HasPendingLocalUpload)
+                        {
+                            canRetry = integrity.PendingUploadCanRetryDirectly;
+                            if (!string.IsNullOrWhiteSpace(integrity.Message))
+                            {
+                                detailMessage = integrity.Message;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("SynchronizationCoordinator", "Impossibile verificare lo stato cloud per pending_upload", ex);
+                }
+            }
+
             if (canRetry)
             {
                 var choice = System.Windows.MessageBox.Show(
@@ -691,12 +1033,16 @@ namespace RevitDriveConnector.Addin.Services
             }
             else
             {
+                string msgHeader = !string.IsNullOrWhiteSpace(detailMessage)
+                    ? detailMessage
+                    : $"La sincronizzazione locale precedente (basata su v{pending.ExpectedBaseVersion}) non era stata caricata su Google Drive e nel frattempo il modello su Drive è avanzato.";
+
                 var choice = System.Windows.MessageBox.Show(
-                    $"{detailMessage}\n\n" +
+                    $"{msgHeader}\n\n" +
                     "Per non perdere il tuo lavoro:\n" +
-                    "1) Usa 'Salva con nome' in Revit per salvare una copia di sicurezza delle tue modifiche.\n" +
-                    "2) Poi riapri il progetto da 'Apri da Google Drive' con 'Crea nuovo locale'.\n\n" +
-                    "Vuoi resettare lo stato di upload pendente locale ORA per poter scaricare la nuova versione da Google Drive? (Scegli 'No' se devi prima salvare una copia del tuo file).",
+                    "1) Usa 'File → Salva con nome' in Revit per salvare una copia di sicurezza delle tue modifiche.\n" +
+                    "2) Poi chiudi il file e riapri il progetto da 'Apri da Google Drive' spuntando 'Crea nuovo locale'.\n\n" +
+                    "Vuoi resettare lo stato di upload pendente locale ORA? (Scegli 'No' se devi prima salvare una copia del tuo file).",
                     "Drive Connector - Conflitto Upload Pendente",
                     System.Windows.MessageBoxButton.YesNo,
                     System.Windows.MessageBoxImage.Warning);
@@ -704,7 +1050,14 @@ namespace RevitDriveConnector.Addin.Services
                 if (choice == System.Windows.MessageBoxResult.Yes)
                 {
                     CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
-                    return true;
+                    System.Windows.MessageBox.Show(
+                        "Stato di upload pendente locale resettato.\n\n" +
+                        "La sincronizzazione corrente è stata annullata per evitare errori di 'Modello centrale incompatibile'. " +
+                        "Chiudi questo modello locale e riapri il progetto da 'Apri da Google Drive' con 'Crea nuovo locale' spuntato.",
+                        "Drive Connector - Riapertura Richiesta",
+                        System.Windows.MessageBoxButton.OK,
+                        System.Windows.MessageBoxImage.Information);
+                    return false;
                 }
                 return false;
             }
@@ -776,7 +1129,7 @@ namespace RevitDriveConnector.Addin.Services
                     ProjectId = projectId,
                     User = user,
                     Machine = Environment.MachineName,
-                    TimeoutSeconds = Math.Max(120, cfg.SyncTimeoutSeconds)
+                    TimeoutSeconds = Math.Max(180, cfg.SyncTimeoutSeconds)
                 };
 
                 var lockTask = Task.Run(() => IpcClient.SendRequestAsync(new IpcRequest
@@ -813,6 +1166,12 @@ namespace RevitDriveConnector.Addin.Services
                     return false;
                 }
 
+                if (!VerifyOpenSessionCompatible(doc, centralPath, localProjectDir, out string compatReason))
+                {
+                    errorMessage = $"Modello locale non allineato al centrale ({compatReason}). Chiudi il modello e riaprilo da 'Apri da Google Drive' spuntando 'Crea nuovo locale'.";
+                    return false;
+                }
+
                 if (gatekeeper.WasUpdatedFromCloud || reloadIfCloudUpdated)
                 {
                     try
@@ -820,6 +1179,7 @@ namespace RevitDriveConnector.Addin.Services
                         SuppressNextReloadAlignment = true;
                         LiveElementLockService.IsSyncOrReloadActive = true;
                         doc.ReloadLatest(new ReloadLatestOptions());
+                        RefreshOpenDocumentLineage(doc, centralPath);
                     }
                     catch (Exception reloadEx)
                     {
@@ -844,7 +1204,18 @@ namespace RevitDriveConnector.Addin.Services
                     CreatedAtUtc = DateTime.UtcNow
                 });
 
-                bool shouldUpload = revitAction();
+                bool shouldUpload;
+                IsSynchronizingWithCentral = true;
+                LiveElementLockService.IsSyncOrReloadActive = true;
+                try
+                {
+                    shouldUpload = revitAction();
+                }
+                finally
+                {
+                    IsSynchronizingWithCentral = false;
+                    LiveElementLockService.IsSyncOrReloadActive = false;
+                }
                 if (!shouldUpload)
                 {
                     CentralSnapshotHelper.ClearPendingUpload(localProjectDir);
@@ -868,6 +1239,8 @@ namespace RevitDriveConnector.Addin.Services
                     return false;
                 }
 
+                WorksharingCompatibilityService.WriteLocalLineageSidecar(doc.PathName, centralPath, localProjectDir);
+                RefreshOpenDocumentLineage(doc, centralPath);
                 LiveElementLockService.OnDocumentSynchronized(doc);
                 return true;
             }

@@ -196,15 +196,23 @@ namespace RevitDriveConnector.Addin.Services
             if (items.Count == 0) return false;
 
             var elemIds = items.Select(i => i.Id).ToList();
+            LiveElementLockService.IsSyncOrReloadActive = true;
             try
             {
+                using var trans = new Transaction(doc, "Isola Elementi Bloccati");
+                trans.Start();
                 view.IsolateElementsTemporary(elemIds);
+                trans.Commit();
                 return true;
             }
             catch (Exception ex)
             {
                 AppLogger.Warn("VisualLocksService", "Impossibile isolare elementi in vista temporanea", ex);
                 return false;
+            }
+            finally
+            {
+                LiveElementLockService.IsSyncOrReloadActive = false;
             }
         }
 
@@ -216,14 +224,22 @@ namespace RevitDriveConnector.Addin.Services
             if (doc == null || view == null) return;
 
             // 1. Reset Temporary Hide/Isolate
+            LiveElementLockService.IsSyncOrReloadActive = true;
             try
             {
                 if (view.IsInTemporaryViewMode(TemporaryViewMode.TemporaryHideIsolate))
                 {
+                    using var trans = new Transaction(doc, "Ripristina Isolamento Temporaneo");
+                    trans.Start();
                     view.DisableTemporaryViewMode(TemporaryViewMode.TemporaryHideIsolate);
+                    trans.Commit();
                 }
             }
             catch { }
+            finally
+            {
+                LiveElementLockService.IsSyncOrReloadActive = false;
+            }
 
             // 2. Clear graphic overrides if any were applied
             if (HighlightedElementIds.Count > 0)

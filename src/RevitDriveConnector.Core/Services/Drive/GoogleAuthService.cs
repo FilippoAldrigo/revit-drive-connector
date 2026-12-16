@@ -155,48 +155,90 @@ namespace RevitDriveConnector.Core.Services.Drive
 
         public async Task<GoogleAccountInfo?> ValidateCurrentCredentialAsync(CancellationToken ct = default)
         {
-            if (!HasAuth) return null;
+            var (account, _, _) = await ValidateCredentialDetailedAsync(ct);
+            return account;
+        }
 
-            try
+        public async Task<(GoogleAccountInfo? Account, bool IsNetworkError, string? ErrorMessage)> ValidateCredentialDetailedAsync(CancellationToken ct = default)
+        {
+            if (!HasAuth) return (null, false, "Account Google non collegato.");
+
+            string? lastNetError = null;
+            int[] retryDelaysMs = { 400, 1000, 2200 };
+
+            for (int attempt = 0; attempt <= retryDelaysMs.Length; attempt++)
             {
-                using var req = await CreateAuthorizedRequestAsync(HttpMethod.Get, "https://www.googleapis.com/drive/v3/about?fields=user", ct);
-                using var resp = await _http.SendAsync(req, ct);
-                if (resp.StatusCode == HttpStatusCode.Unauthorized)
+                try
                 {
-                    AppLogger.Warn("GoogleAuthService", "Risposta 401 Unauthorized da Google Drive API. Pulizia token_store.");
-                    InvalidateCredentialAndClearTokenStore();
-                    return null;
-                }
-
-                if (resp.IsSuccessStatusCode)
-                {
-                    string json = await resp.Content.ReadAsStringAsync(ct);
-                    var about = JsonSerializer.Deserialize<DriveAboutResponse>(json);
-                    if (about?.User != null)
+                    using var req = await CreateAuthorizedRequestAsync(HttpMethod.Get, "https://www.googleapis.com/drive/v3/about?fields=user", ct);
+                    using var resp = await _http.SendAsync(req, ct);
+                    if (resp.StatusCode == HttpStatusCode.Unauthorized)
                     {
-                        _connectedEmail = about.User.EmailAddress ?? "";
-                        return new GoogleAccountInfo
-                        {
-                            IsConnected = true,
-                            HasClientCredentials = File.Exists(CredentialsPath),
-                            Email = _connectedEmail,
-                            DisplayName = about.User.DisplayName ?? "",
-                            PictureUrl = about.User.PhotoLink ?? "",
-                            StatusMessage = $"Connesso come {about.User.DisplayName} ({_connectedEmail})"
-                        };
+                        AppLogger.Warn("GoogleAuthService", "Risposta 401 Unauthorized da Google Drive API. Pulizia token_store.");
+                        InvalidateCredentialAndClearTokenStore();
+                        return (null, false, "Sessione Google scaduta o revocata (401 Unauthorized).");
                     }
+
+                    int code = (int)resp.StatusCode;
+                    if ((code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504) && attempt < retryDelaysMs.Length)
+                    {
+                        lastNetError = $"HTTP {code}";
+                        await Task.Delay(retryDelaysMs[attempt], ct);
+                        continue;
+                    }
+
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        string json = await resp.Content.ReadAsStringAsync(ct);
+                        var about = JsonSerializer.Deserialize<DriveAboutResponse>(json);
+                        if (about?.User != null)
+                        {
+                            _connectedEmail = about.User.EmailAddress ?? "";
+                            var acct = new GoogleAccountInfo
+                            {
+                                IsConnected = true,
+                                HasClientCredentials = File.Exists(CredentialsPath),
+                                Email = _connectedEmail,
+                                DisplayName = about.User.DisplayName ?? "",
+                                PictureUrl = about.User.PhotoLink ?? "",
+                                StatusMessage = $"Connesso come {about.User.DisplayName} ({_connectedEmail})"
+                            };
+                            return (acct, false, null);
+                        }
+                    }
+
+                    return (null, false, $"Risposta non valida da Google API ({resp.StatusCode}).");
                 }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Warn("GoogleAuthService", "Verifica stato utente fallita", ex);
-                if (IsAuthenticationError(ex))
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
+                    throw;
+                }
+                catch (Exception ex) when (IsAuthenticationError(ex))
+                {
+                    AppLogger.Warn("GoogleAuthService", "Verifica stato utente: errore di autenticazione", ex);
                     InvalidateCredentialAndClearTokenStore();
+                    return (null, false, ex.Message);
+                }
+                catch (Exception ex) when (ex is HttpRequestException || ex is IOException || (ex is TaskCanceledException && !ct.IsCancellationRequested))
+                {
+                    lastNetError = ex.Message;
+                    if (attempt < retryDelaysMs.Length)
+                    {
+                        AppLogger.Warn("GoogleAuthService", $"Verifica stato utente: errore di rete transitorio (tentativo {attempt + 1}/{retryDelaysMs.Length + 1})", ex);
+                        await Task.Delay(retryDelaysMs[attempt], ct);
+                        continue;
+                    }
+                    AppLogger.Warn("GoogleAuthService", "Verifica stato utente fallita per errore di rete; credenziale locale mantenuta.", ex);
+                    return (null, true, lastNetError);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("GoogleAuthService", "Verifica stato utente fallita", ex);
+                    return (null, false, ex.Message);
                 }
             }
 
-            return null;
+            return (null, true, lastNetError ?? "Errore di rete verso Google Drive.");
         }
 
         public async Task<bool> InitializeAsync(CancellationToken ct = default)
@@ -217,17 +259,23 @@ namespace RevitDriveConnector.Core.Services.Drive
                         ct,
                         new FileDataStore(TokenStorePath, true));
 
-                    var validated = await ValidateCurrentCredentialAsync(ct);
-                    if (validated == null || !validated.IsConnected)
+                    var (validated, isNetworkError, _) = await ValidateCredentialDetailedAsync(ct);
+                    if (validated != null && validated.IsConnected)
                     {
-                        _credential = null;
-                        _connectedEmail = string.Empty;
-                        AppLogger.Warn("GoogleAuthService", "Sessione Google salvata non valida o scaduta.");
-                        return false;
+                        AppLogger.Info("GoogleAuthService", $"Connessione automatica Google Drive API v3 riuscita ({_connectedEmail}).");
+                        return true;
                     }
 
-                    AppLogger.Info("GoogleAuthService", $"Connessione automatica Google Drive API v3 riuscita ({_connectedEmail}).");
-                    return true;
+                    if (isNetworkError && _credential != null)
+                    {
+                        AppLogger.Warn("GoogleAuthService", "Inizializzazione offline: token OAuth locale mantenuto fino al ripristino della rete.");
+                        return true;
+                    }
+
+                    _credential = null;
+                    _connectedEmail = string.Empty;
+                    AppLogger.Warn("GoogleAuthService", "Sessione Google salvata non valida o scaduta.");
+                    return false;
                 }
 
                 return false;
@@ -336,7 +384,18 @@ namespace RevitDriveConnector.Core.Services.Drive
             }
             catch (Exception ex)
             {
-                AppLogger.Warn("GoogleAuthService", "Errore connessione OAuth, tento ri-autenticazione pulita", ex);
+                if (!IsAuthenticationError(ex))
+                {
+                    AppLogger.Warn("GoogleAuthService", "Errore connessione OAuth non di autenticazione", ex);
+                    return new GoogleAccountInfo
+                    {
+                        IsConnected = false,
+                        HasClientCredentials = true,
+                        StatusMessage = $"Errore di connessione: {ex.Message}"
+                    };
+                }
+
+                AppLogger.Warn("GoogleAuthService", "Errore autenticazione OAuth, tento ri-autenticazione pulita", ex);
                 try
                 {
                     if (Directory.Exists(TokenStorePath))

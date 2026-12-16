@@ -154,7 +154,7 @@ namespace RevitDriveConnector.Core.Services.Drive
 
             try
             {
-                int timeoutSeconds = lockReq.TimeoutSeconds > 0 ? lockReq.TimeoutSeconds : _configProvider().SyncTimeoutSeconds;
+                int timeoutSeconds = Math.Max(180, lockReq.TimeoutSeconds > 0 ? lockReq.TimeoutSeconds : _configProvider().SyncTimeoutSeconds);
                 string? cloudFolderId = await _folders.GetProjectFolderIdAsync(lockReq.ProjectId, createIfMissing: false, ct);
                 if (string.IsNullOrEmpty(cloudFolderId))
                 {
@@ -211,6 +211,26 @@ namespace RevitDriveConnector.Core.Services.Drive
                     byte[] extBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(ownExisting.data, new JsonSerializerOptions { WriteIndented = true }));
                     using var extStream = new MemoryStream(extBytes);
                     await _api.UpdateFileContentAsync(ownExisting.driveItem.Id, extStream, ct);
+
+                    // Re-read after brief arbitration delay to make sure no competing colleague lock won concurrently
+                    await Task.Delay(400, ct);
+                    var verifyLocks = await ReadCloudLocksAsync(cloudConnectorId, NetworkTimeHelper.GetAccurateUtc(), timeoutSeconds, deleteExpired: false, ct);
+                    var winnerExisting = SelectWinner(verifyLocks);
+                    if (winnerExisting.data != null &&
+                        !string.Equals(winnerExisting.data.LockToken, ownExisting.data.LockToken, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new LockResponse
+                        {
+                            Status = SyncLockStatus.LockDeniedBusy,
+                            LockToken = null,
+                            CurrentHolder = winnerExisting.data.User,
+                            CurrentHolderMachine = winnerExisting.data.Machine,
+                            AcquiredAtUtc = winnerExisting.data.AcquiredAtUtc,
+                            ExpiresAtUtc = winnerExisting.data.ExpiresAtUtc,
+                            Message = $"Lock conteso: sincronizzazione già avviata da {winnerExisting.data.User} ({winnerExisting.data.Machine}). Riprova tra qualche secondo."
+                        };
+                    }
+
                     _activeLockFiles[ownExisting.data.LockToken] = (ownExisting.driveItem.Id, ownExisting.data);
 
                     return new LockResponse
@@ -316,7 +336,7 @@ namespace RevitDriveConnector.Core.Services.Drive
             if (!_auth.HasAuth) await _auth.InitializeAsync(ct);
             if (!_auth.HasAuth) return false;
 
-            int ext = extendSeconds > 0 ? extendSeconds : _configProvider().SyncTimeoutSeconds;
+            int ext = Math.Max(180, extendSeconds > 0 ? extendSeconds : _configProvider().SyncTimeoutSeconds);
 
             try
             {
@@ -357,7 +377,10 @@ namespace RevitDriveConnector.Core.Services.Drive
             catch (Exception ex)
             {
                 AppLogger.Warn("CloudLockService", $"Heartbeat fallito per '{projectName}'", ex);
-                _activeLockFiles.TryRemove(lockToken, out _);
+                if (ex is System.Net.Http.HttpRequestException hre && hre.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    _activeLockFiles.TryRemove(lockToken, out _);
+                }
                 return false;
             }
         }
